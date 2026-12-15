@@ -1,0 +1,112 @@
+---
+title: "Authentication"
+description: "How to send your ClockIt API key and App ID, how keys are created and replaced, and how to keep them safe."
+---
+
+Every call needs two things: your **API key** and your **App ID**. You get both from the ClockIt web app. See the [Quickstart](/quickstart) for the click path.
+
+## Send the key in the header
+
+Put the key in the `Authorization` header, after the word `Bearer` and one space:
+
+```text
+Authorization: Bearer YOUR_API_KEY
+```
+
+- Write `Bearer` with a capital **B**. `bearer` is rejected.
+- Do not add quotes around the key.
+- If the header is missing or has the wrong shape, you get error `8000`.
+
+## Put the App ID in the URL
+
+The App ID goes in the path, right after `/app/`:
+
+```bash
+curl "https://api.clockit.io/api/v1/app/YOUR_APP_ID/holidays?start_date=2026-12-01&end_date=2026-12-31" \
+  -H "Authorization: Bearer YOUR_API_KEY"
+```
+
+- The ping endpoint is the one exception. Its path has no App ID, so send it as a query value: `/api/public/ping?appId=YOUR_APP_ID`. Always send `?appId=`. Without it, you get HTTP `500` with an empty `{}` body.
+- The key and the App ID must belong together. If either one is wrong, you get error `8003`.
+
+## Send JSON when you write
+
+The punch endpoint is a `POST`. Any call that is not a `GET` or `HEAD` must send this header:
+
+```text
+Content-Type: application/json
+```
+
+- `application/json; charset=utf-8` is fine too.
+- Any other type, or no type, gets error `8001`.
+- The punch endpoint does not read the body. Send `{}` or no body. If you do send a body, it must be valid JSON, or you get error `402`.
+
+```bash
+curl -X POST "https://api.clockit.io/api/v1/app/YOUR_APP_ID/users/aB3xY/clock" \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json"
+```
+
+## What ClockIt checks, in order
+
+ClockIt runs these checks on every call. The first one that fails decides the error you see.
+
+| Step | Check | Error if it fails |
+|---|---|---|
+| 1 | A body sent as `application/json` is valid JSON | `402` |
+| 2 | The `Authorization` header is there | `8000` |
+| 3 | A call that is not `GET` or `HEAD` sends `Content-Type: application/json` | `8001` |
+| 4 | The header looks like `Bearer YOUR_API_KEY` | `8000` |
+| 5 | The App ID and the key match a live key | `8003` |
+| 6 | Your company account is not blocked for billing | HTTP `423`, code `1` |
+
+Because of this order, a `POST` with a wrong key and no `Content-Type` shows `8001`, not `8003`. Fix the errors one at a time.
+
+## What a key can do
+
+- **It acts for the whole company**, not for one person. It sees every site and every employee.
+- **There are no scopes.** Every key can call every endpoint, including the punch endpoint.
+- **Each call is logged.** ClockIt stores the key, your company and the caller's IP address for every call.
+
+## Key lifecycle
+
+Your company has **one key at a time**. You manage it on the API key screen (**Manage API** in the ClockIt web app, **API Keys** in the classic web app).
+
+| Action | How | What happens |
+|---|---|---|
+| Create | Click **Refresh** when the boxes are empty | ClockIt makes a new key and shows the **App ID** and **Key**. |
+| View | Open the screen | The screen shows the current App ID and key every time it loads. |
+| Replace | Click **Refresh** when a key exists | ClockIt deletes the old key, then makes a new one. The old key stops working at once. |
+| Delete | Click **Delete** (in the classic web app, then **Confirm**) | The key is deleted. Every call with it now gets `8003`. |
+
+Good to know:
+
+- **Your App ID never changes.** It is tied to your company. When you replace the key, only the key changes.
+- **Only active keys work.** A key made on this screen is active until you delete or replace it. There is no switch to pause a key. To stop a key, delete it.
+- **One key means one secret to share.** If two tools use the same key and you replace it, update both tools.
+- **Who can manage keys:** only a user with the permission **Allow this user to manage company billing**.
+
+## Keep your key secret
+
+Anyone with your key can read all your employee data and add punches.
+
+- **Keep it on your server.** Store it in an environment variable or a secrets manager.
+- **Never ship it to a browser or a mobile app.** People can read anything you send to their device.
+- **Never commit it to git** or paste it in a ticket or a chat.
+- **If it leaks, replace it now.** Click **Refresh** on the API key screen, then update your code with the new key.
+
+## Billing block
+
+If your company's ClockIt account is blocked for billing, every API call fails with HTTP `423`:
+
+```json
+{
+  "httpStatusCode": 423,
+  "code": 1,
+  "message": "You account is currently blocked. Please contact your admin."
+}
+```
+
+- This is not a problem with your key. The key is fine.
+- **How to fix it:** a ClockIt admin signs in and fixes billing, for example by paying an open invoice or choosing a plan. Calls work again once the account is unblocked.
+- The key check runs first. So with a wrong key you see `8003`, even if the account is also blocked.

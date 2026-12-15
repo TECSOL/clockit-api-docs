@@ -1,0 +1,2177 @@
+openapi: 3.1.0
+
+info:
+  title: ClockIt Public API
+  version: "1.0.0"
+  description: |
+    Read time logs, schedules, reports, holidays and leave from your ClockIt
+    company, and clock employees in and out from your own systems.
+
+    **How to call it**
+
+    - Every request needs your API key in the `Authorization` header, as
+      `Authorization: Bearer <apiKey>`. The word `Bearer` is case sensitive.
+    - Every request needs your App ID. On `/api/v1/app/{appId}/...` routes it
+      goes in the path. On `/api/public/ping` it goes in the query string.
+    - An admin with billing rights makes the key in ClockIt under Company
+      settings, Manage API. Each company has one key. The key acts for the
+      whole company, not for one person.
+
+    **Ids**
+
+    Every id the API sends or takes (`user_id`, `site_id`, `department_id`,
+    `schedule_id`, `next_cursor` and so on) is a short text code, such as
+    `aB3xK`. It is at least 5 letters and digits long. Pass ids back exactly as
+    you got them. Do not try to turn them into numbers.
+
+    **Dates and times**
+
+    - Send dates as `YYYY-MM-DD`, for example `2026-11-27`. Do not add a time,
+      a `T` or a `Z`.
+    - Dates and times in responses are the employee's local wall clock time.
+      ClockIt uses the time zone of the employee's site, or the employee's own
+      time zone if an admin set one. Times have no offset, such as
+      `2026-11-27 08:50:00`.
+    - In time logs, check-ins and the attendance report, a "day" is a work
+      day, not always a calendar day. A punch or check-in made before the
+      start time of the employee's work hours template counts toward the day
+      before. Example: a night shift template starts at 22:00. A punch at
+      04:22 on 2025-11-17 is listed under `2025-11-16`. Schedules use the
+      date the shift is scheduled on. Holidays and leave use plain calendar
+      dates.
+    - Durations are whole milliseconds. Divide by 3,600,000 to get hours.
+
+    **Errors**
+
+    Errors come back as JSON with a number `code`, the `httpStatusCode` and a
+    plain `message`. Check `code` in your code, not the message text.
+
+    If you send a body with `Content-Type: application/json` and it is not
+    valid JSON, any route returns code `402` ("Invalid parameters."). This
+    check runs before the API key check, so you can get `402` even with a
+    wrong key.
+  contact:
+    name: ClockIt support
+    email: hello@clockit.io
+
+servers:
+  - url: https://api.clockit.io
+    description: Production
+
+security:
+  - apiKey: []
+
+tags:
+  - name: Health
+    description: Check that your key and App ID work.
+  - name: Time logs
+    description: Daily punches and worked time for each employee.
+  - name: Schedules
+    description: Scheduled shifts, with the punches and project time logged against each one.
+  - name: Organization
+    description: Sites and departments in your company.
+  - name: Punch
+    description: Clock an employee in or out from your own system.
+  - name: Access rules
+    description: The geofences and approved IP addresses that limit where an employee can punch.
+  - name: Reports
+    description: The attendance report, one row per employee per day.
+  - name: Leave
+    description: Holidays, leave requests and leave balances.
+
+paths:
+  /api/public/ping:
+    get:
+      operationId: ping
+      tags: [Health]
+      summary: Check your API key
+      description: |
+        Use this call to test your setup. It checks your API key and App ID and
+        returns `success: true` if both are right.
+
+        Unlike the other routes, `ping` has no App ID in the path. Send it in
+        the query string as `?appId=<your App ID>`.
+
+        If you leave out `appId`, the server returns status 500 with an empty
+        body `{}` instead of a clear error. Always send `appId`.
+
+        A successful ping also counts as API use, so a blocked company gets
+        status 423 here too.
+      parameters:
+        - name: appId
+          in: query
+          required: true
+          description: Your App ID, the same value you put in the path on other routes.
+          schema:
+            type: string
+            minLength: 5
+          example: Xk3pQ
+      responses:
+        "200":
+          description: The key and App ID are valid and the company is active.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success]
+                properties:
+                  success:
+                    type: boolean
+                    const: true
+                    description: Always `true` on a 200 response.
+              example:
+                success: true
+        "400":
+          $ref: "#/components/responses/AuthError"
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+        "500":
+          description: |
+            The `appId` query parameter is missing. The body is an empty
+            object.
+          content:
+            application/json:
+              schema:
+                type: object
+                maxProperties: 0
+              example: {}
+
+  /api/v1/app/{appId}/users/logs:
+    get:
+      operationId: listUsersTimeLogs
+      tags: [Time logs]
+      summary: List time logs for all employees
+      description: |
+        Returns one entry per day in the range. Each day lists every active,
+        tracked employee in the company, with their punches and the worked,
+        break and overtime time for that day.
+
+        Employees with no punches still appear, with an empty `punches` list
+        and `null` for `punched_in` and `punched_out`. This lets you see who
+        was expected to work but did not.
+
+        **Time zone:** each employee's day and punch times are in that
+        employee's local time (site time zone, or the employee's own time zone
+        if set).
+
+        **Work day:** each `date` is a work day. A punch made before the start
+        time of the employee's work hours template counts toward the day
+        before. Example: with a template that starts at 22:00, punches at 22:00
+        on 2026-12-01 and 06:00 on 2026-12-02 are both listed under
+        `2026-12-01`. So a punch can appear under a date one day earlier than
+        its own `date` text.
+
+        **Range:** the server does not cap the range, but large ranges are
+        slow. Ask for 31 days or less per call and split longer periods.
+      parameters:
+        - $ref: "#/components/parameters/AppId"
+        - $ref: "#/components/parameters/StartDate"
+        - $ref: "#/components/parameters/EndDate"
+      responses:
+        "200":
+          description: One entry per day, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [date, employees]
+                      properties:
+                        date:
+                          $ref: "#/components/schemas/Date"
+                        employees:
+                          type: array
+                          description: Every active, tracked employee for this day.
+                          items:
+                            $ref: "#/components/schemas/EmployeeDayLog"
+              example:
+                data:
+                  - date: "2026-11-27"
+                    employees:
+                      - user_id: "G0VAa"
+                        employee_id: "EMP-1042"
+                        first_name: "Jane"
+                        last_name: "Doe"
+                        email: "jane.doe@example.com"
+                        site_name: "Head Office"
+                        department_name: "Engineering"
+                        template_name: "9 to 5:30"
+                        tags: ["Full time"]
+                        punched_in: "2026-11-27 08:50:00"
+                        punched_out: "2026-11-27 21:55:00"
+                        punches:
+                          - type: "Biometric"
+                            date: "2026-11-27 08:50:00"
+                            latitude: null
+                            longitude: null
+                          - type: "Biometric"
+                            date: "2026-11-27 21:55:00"
+                            latitude: null
+                            longitude: null
+                        total_worked_duration_in_milliseconds: 43500000
+                        total_break_duration_in_milliseconds: 3600000
+                        total_duration_in_milliseconds: 47100000
+                        total_required_work_duration_in_milliseconds: 27000000
+                        total_direct_overtime_in_milliseconds: 16500000
+                      - user_id: "O21eM"
+                        employee_id: null
+                        first_name: "John"
+                        last_name: "Smith"
+                        email: "john.smith@example.com"
+                        site_name: "Head Office"
+                        department_name: "Engineering"
+                        template_name: "9 to 5:30"
+                        tags: []
+                        punched_in: null
+                        punched_out: null
+                        punches: []
+                        total_worked_duration_in_milliseconds: 0
+                        total_break_duration_in_milliseconds: 0
+                        total_duration_in_milliseconds: 0
+                        total_required_work_duration_in_milliseconds: 27000000
+                        total_direct_overtime_in_milliseconds: 0
+        "400":
+          description: |
+            The request was rejected. See `code`.
+
+            - `8000`, `8003`: bad auth header, App ID or key.
+            - `9000`: `start_date` missing or not a real date.
+            - `9001`: `end_date` missing or not a real date.
+            - `9002`: `end_date` is before `start_date`.
+            - `101`: the dates passed the check but could not be read, for
+              example `27-11-2026` instead of `2026-11-27`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                malformedHeader:
+                  $ref: "#/components/examples/MalformedHeader"
+                invalidAppId:
+                  $ref: "#/components/examples/InvalidAppId"
+                invalidStartDate:
+                  $ref: "#/components/examples/InvalidStartDate"
+                invalidEndDate:
+                  $ref: "#/components/examples/InvalidEndDate"
+                endBeforeStart:
+                  $ref: "#/components/examples/EndBeforeStart"
+                notFound:
+                  $ref: "#/components/examples/NotFound"
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+
+  /api/v1/app/{appId}/checkins/logs:
+    get:
+      operationId: listCheckinLogs
+      tags: [Time logs]
+      summary: List check-ins for all employees
+      description: |
+        Returns one entry per day in the range. Each day lists every active,
+        tracked employee with the check-ins they made that day. A check-in is a
+        visit logged from the mobile app, such as a client site visit, with a
+        location, a note and optional photos.
+
+        Employees with no check-ins still appear, with an empty `checkins`
+        list.
+
+        **Photos:** photo links are signed links. Each link works for at least
+        1 hour and stops working within 2 hours of your call. Download the file
+        right away if you need to keep it, or call again for a fresh link.
+
+        **Time zone:** dates and times are in each employee's local time.
+
+        **Work day:** each `date` is a work day. A check-in made before the
+        start time of the employee's work hours template counts toward the day
+        before. Example: with a template that starts at 22:00, a check-in at
+        04:30 on 2026-12-02 is listed under `2026-12-01`.
+
+        **Range:** the server does not cap the range. Ask for 31 days or less
+        per call.
+      parameters:
+        - $ref: "#/components/parameters/AppId"
+        - $ref: "#/components/parameters/StartDate"
+        - $ref: "#/components/parameters/EndDate"
+      responses:
+        "200":
+          description: One entry per day, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [date, employees]
+                      properties:
+                        date:
+                          $ref: "#/components/schemas/Date"
+                        employees:
+                          type: array
+                          items:
+                            $ref: "#/components/schemas/EmployeeDayCheckins"
+              example:
+                data:
+                  - date: "2025-10-05"
+                    employees:
+                      - user_id: "G02Aa"
+                        employee_id: "EMP-1001"
+                        first_name: "Jane"
+                        last_name: "Doe"
+                        email: "jane.doe@example.com"
+                        site_name: "Head Office"
+                        department_name: "Sales"
+                        template_name: "Field staff"
+                        tags: ["Field", "North region"]
+                        checkins:
+                          - checkin_id: "J15gD"
+                            checkin_date: "2025-10-05 11:04:22"
+                            checkin_description: "Visited Acme warehouse"
+                            checkin_latitude: 25.1296839
+                            checkin_longitude: 55.40099
+                            checkin_accuracy: 100
+                            checkout_date: null
+                            checkout_latitude: null
+                            checkout_longitude: null
+                            checkout_accuracy: null
+                            photos:
+                              - "https://s3.us-east-1.amazonaws.com/cdn.clockit.io/mobile/checkin/photos/115.1759647882.png?X-Amz-Expires=7200&X-Amz-Signature=..."
+        "400":
+          description: |
+            The request was rejected. See `code`.
+
+            - `8000`, `8003`: bad auth header, App ID or key.
+            - `9000`, `9001`, `9002`: bad or missing dates.
+            - `101`: the dates passed the check but could not be read.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                malformedHeader:
+                  $ref: "#/components/examples/MalformedHeader"
+                invalidAppId:
+                  $ref: "#/components/examples/InvalidAppId"
+                invalidStartDate:
+                  $ref: "#/components/examples/InvalidStartDate"
+                invalidEndDate:
+                  $ref: "#/components/examples/InvalidEndDate"
+                endBeforeStart:
+                  $ref: "#/components/examples/EndBeforeStart"
+                notFound:
+                  $ref: "#/components/examples/NotFound"
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+
+  /api/v1/app/{appId}/users/{user_id}/logs:
+    get:
+      operationId: getUserTimeLogs
+      tags: [Time logs]
+      summary: List time logs for one employee
+      description: |
+        Returns one entry per day in the range for one employee, with their
+        first punch in, last punch out and every punch.
+
+        This route returns less than the all-employees route: it has no
+        duration fields. It also names the id field `userId`, not `user_id`.
+        If you need worked time, use
+        "List time logs for all employees" or the attendance report.
+
+        If the employee is not in your company, or is not active and tracked,
+        each day comes back with an empty `employee` object `{}`.
+
+        **Time zone:** dates and times are in the employee's local time.
+
+        **Work day:** each `date` is a work day. A punch made before the start
+        time of the employee's work hours template counts toward the day
+        before, the same as on "List time logs for all employees".
+
+        **Range:** the server does not cap the range. Ask for 31 days or less
+        per call.
+      parameters:
+        - $ref: "#/components/parameters/AppId"
+        - $ref: "#/components/parameters/UserIdPath"
+        - $ref: "#/components/parameters/StartDate"
+        - $ref: "#/components/parameters/EndDate"
+      responses:
+        "200":
+          description: One entry per day, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [date, employee]
+                      properties:
+                        date:
+                          $ref: "#/components/schemas/Date"
+                        employee:
+                          description: |
+                            The employee's log for this day. An empty object
+                            `{}` if the employee has no row for this day.
+                          oneOf:
+                            - $ref: "#/components/schemas/SingleEmployeeDayLog"
+                            - type: object
+                              maxProperties: 0
+                              description: No row for this employee on this day.
+              example:
+                data:
+                  - date: "2026-11-26"
+                    employee:
+                      userId: "G0VAa"
+                      employee_id: "EMP-1042"
+                      first_name: "Jane"
+                      last_name: "Doe"
+                      email: "jane.doe@example.com"
+                      site_name: "Head Office"
+                      department_name: "Engineering"
+                      template_name: "9 to 5:30"
+                      tags: []
+                      punched_in: "2026-11-26 09:00:00"
+                      punched_out: "2026-11-26 17:30:00"
+                      punches:
+                        - type: "Biometric"
+                          date: "2026-11-26 09:00:00"
+                          latitude: null
+                          longitude: null
+                        - type: "Biometric"
+                          date: "2026-11-26 17:30:00"
+                          latitude: null
+                          longitude: null
+        "400":
+          description: |
+            The request was rejected. See `code`.
+
+            - `8000`, `8003`: bad auth header, App ID or key.
+            - `9003`: `user_id` is not a valid id.
+            - `9000`, `9001`, `9002`: bad or missing dates.
+            - `101`: the dates passed the check but could not be read.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                malformedHeader:
+                  $ref: "#/components/examples/MalformedHeader"
+                invalidAppId:
+                  $ref: "#/components/examples/InvalidAppId"
+                invalidUserId:
+                  $ref: "#/components/examples/InvalidUserId"
+                invalidStartDate:
+                  $ref: "#/components/examples/InvalidStartDate"
+                invalidEndDate:
+                  $ref: "#/components/examples/InvalidEndDate"
+                endBeforeStart:
+                  $ref: "#/components/examples/EndBeforeStart"
+                notFound:
+                  $ref: "#/components/examples/NotFound"
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+
+  /api/v1/app/{appId}/users/schedules:
+    get:
+      operationId: listUsersSchedules
+      tags: [Schedules]
+      summary: List employee schedules
+      description: |
+        Returns employees with the shifts scheduled for them in the date range.
+        Each shift includes the punches made against it, the first clock in,
+        the last clock out, worked and break time, and any project time logged
+        during the shift.
+
+        **Paging:** results come one page of employees at a time, ordered by
+        employee. A page holds up to 50 employees. If `next_cursor` is not
+        `null`, call again with the same filters and `cursor=<next_cursor>` to
+        get the next page. Stop when `next_cursor` is `null`. When the last
+        page is exactly full you get one extra call that returns an empty
+        `data` list and `next_cursor: null`.
+
+        **Who is listed:** every active, tracked employee that matches the
+        filters, even if they have no shifts in the range. Those employees
+        have an empty `schedules` list.
+
+        **Open shifts:** if an employee is still clocked in to a shift, its
+        `total_work_duration_in_milliseconds` keeps counting up to the moment
+        you call.
+
+        **Time zone:** dates and times are in each employee's local time.
+
+        **Which date:** a shift's `date` is the day it is scheduled on, and the
+        range picks shifts by that date. The work day rule of the time log
+        routes does not apply here. An overnight shift scheduled on
+        2026-12-01 from 22:00 to 06:00 is listed under `2026-12-01`, with an
+        `end_time` on 2026-12-02. Its punches are the ones linked to that
+        shift.
+
+        **Dates are strict here.** `start_date` and `end_date` must be exactly
+        `YYYY-MM-DD`. The range can be at most 31 days, counting both ends.
+      parameters:
+        - $ref: "#/components/parameters/AppId"
+        - $ref: "#/components/parameters/StartDateStrict"
+        - $ref: "#/components/parameters/EndDateStrict31"
+        - name: user_id
+          in: query
+          required: false
+          description: |
+            Only return this employee. Must be a valid id, or you get error
+            `9003`. An id from another company returns an empty list. Send it
+            once only; sending it twice returns `9003`.
+          schema:
+            type: string
+            minLength: 5
+          example: G0VAa
+        - name: site_id
+          in: query
+          required: false
+          description: |
+            Only return employees in this site. Get ids from
+            "List sites". An invalid or empty value returns
+            error `9005`.
+          schema:
+            type: string
+            minLength: 5
+          example: VjV6j
+        - name: department_id
+          in: query
+          required: false
+          description: |
+            Only return employees in this department. Get ids from
+            "List departments". An invalid or empty value
+            returns error `9006`.
+          schema:
+            type: string
+            minLength: 5
+          example: gap1x
+        - name: page_size
+          in: query
+          required: false
+          description: |
+            How many employees per page. Must be a whole number of 1 or more,
+            or you get error `9007`. Values above 50 are lowered to 50.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 50
+          example: 50
+        - name: cursor
+          in: query
+          required: false
+          description: |
+            The `next_cursor` value from the previous page. Leave it out for the
+            first page. An invalid or empty value returns error `9008`.
+          schema:
+            type: string
+            minLength: 5
+          example: G0VAa
+      responses:
+        "200":
+          description: One page of employees with their schedules.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, next_cursor]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/EmployeeSchedules"
+                  next_cursor:
+                    type: [string, "null"]
+                    description: |
+                      Pass this as `cursor` to get the next page. `null` means
+                      there are no more pages.
+              example:
+                data:
+                  - user_id: "G0VAa"
+                    employee_id: "EMP-1042"
+                    first_name: "Jane"
+                    last_name: "Doe"
+                    email: "jane.doe@example.com"
+                    site_name: "Head Office"
+                    department_name: "Engineering"
+                    schedules:
+                      - schedule_id: "xnlMO"
+                        date: "2026-11-20"
+                        name: "Day shift"
+                        start_time: "2026-11-20 09:00:00"
+                        end_time: "2026-11-20 17:00:00"
+                        clock_in: "2026-11-20 08:58:00"
+                        clock_out: "2026-11-20 17:02:00"
+                        punches:
+                          - type: "iOS"
+                            status: "IN"
+                            date: "2026-11-20 08:58:00"
+                          - type: "iOS"
+                            status: "OUT"
+                            date: "2026-11-20 17:02:00"
+                        total_work_duration_in_milliseconds: 29040000
+                        total_break_duration_in_milliseconds: 0
+                        project_time_logs:
+                          - project_name: "Website redesign"
+                            job_code: "WEB-01"
+                            description: "Homepage layout"
+                            is_billable: true
+                            start_date: "2026-11-20 09:00:00"
+                            end_date: "2026-11-20 12:00:00"
+                            duration_in_milliseconds: 10800000
+                        total_project_time_log_duration_in_milliseconds: 10800000
+                  - user_id: "478n4"
+                    employee_id: null
+                    first_name: "John"
+                    last_name: "Smith"
+                    email: "john.smith@example.com"
+                    site_name: "Head Office"
+                    department_name: "Engineering"
+                    schedules: []
+                next_cursor: "478n4"
+        "400":
+          description: |
+            The request was rejected. See `code`.
+
+            - `8000`, `8003`: bad auth header, App ID or key.
+            - `9000`: `start_date` missing or not exactly `YYYY-MM-DD`.
+            - `9001`: `end_date` missing or not exactly `YYYY-MM-DD`.
+            - `9002`: `end_date` is before `start_date`.
+            - `9004`: the range is longer than 31 days.
+            - `9003`, `9005`, `9006`: bad `user_id`, `site_id` or
+              `department_id`.
+            - `9007`: bad `page_size`.
+            - `9008`: bad `cursor`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                malformedHeader:
+                  $ref: "#/components/examples/MalformedHeader"
+                invalidAppId:
+                  $ref: "#/components/examples/InvalidAppId"
+                invalidStartDate:
+                  $ref: "#/components/examples/InvalidStartDate"
+                invalidEndDate:
+                  $ref: "#/components/examples/InvalidEndDate"
+                endBeforeStart:
+                  $ref: "#/components/examples/EndBeforeStart"
+                rangeTooLarge:
+                  $ref: "#/components/examples/DateRangeTooLarge"
+                invalidUserId:
+                  $ref: "#/components/examples/InvalidUserId"
+                invalidSiteId:
+                  $ref: "#/components/examples/InvalidSiteId"
+                invalidDepartmentId:
+                  $ref: "#/components/examples/InvalidDepartmentId"
+                invalidPageSize:
+                  $ref: "#/components/examples/InvalidPageSize"
+                invalidCursor:
+                  $ref: "#/components/examples/InvalidCursor"
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/app/{appId}/sites:
+    get:
+      operationId: listSites
+      tags: [Organization]
+      summary: List sites
+      description: |
+        Returns every site (office or location) in your company, sorted by
+        name. Use `site_id` to filter schedules and departments.
+
+        `timezone` is the site's time zone as ClockIt shows it to admins. The
+        times of employees in this site are reported in this time zone, unless
+        an employee has their own time zone set.
+      parameters:
+        - $ref: "#/components/parameters/AppId"
+      responses:
+        "200":
+          description: All sites, sorted by name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Site"
+              example:
+                data:
+                  - site_id: "VjV6j"
+                    name: "Head Office"
+                    timezone: "(UTC+04:00) Abu Dhabi, Muscat"
+                  - site_id: "G1zRD"
+                    name: "New York Office"
+                    timezone: "(UTC-05:00) Eastern Time (US & Canada)"
+        "400":
+          $ref: "#/components/responses/AuthError"
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/app/{appId}/departments:
+    get:
+      operationId: listDepartments
+      tags: [Organization]
+      summary: List departments
+      description: |
+        Returns every department in your company, sorted by site name and then
+        department name. Each department belongs to one site.
+
+        Pass `site_id` to get only the departments of one site.
+      parameters:
+        - $ref: "#/components/parameters/AppId"
+        - name: site_id
+          in: query
+          required: false
+          description: |
+            Only return departments in this site. An invalid or empty value
+            returns error `9005`. A valid id from another company returns an
+            empty list.
+          schema:
+            type: string
+            minLength: 5
+          example: VjV6j
+      responses:
+        "200":
+          description: Departments, sorted by site name and then name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Department"
+              example:
+                data:
+                  - department_id: "gap1x"
+                    name: "Engineering"
+                    site_id: "VjV6j"
+                  - department_id: "j6Zoj"
+                    name: "Management"
+                    site_id: "VjV6j"
+                  - department_id: "a9WBQ"
+                    name: "Default Department"
+                    site_id: "G1zRD"
+        "400":
+          description: |
+            The request was rejected. See `code`.
+
+            - `8000`, `8003`: bad auth header, App ID or key.
+            - `9005`: `site_id` is not a valid id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                malformedHeader:
+                  $ref: "#/components/examples/MalformedHeader"
+                invalidAppId:
+                  $ref: "#/components/examples/InvalidAppId"
+                invalidSiteId:
+                  $ref: "#/components/examples/InvalidSiteId"
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/app/{appId}/users/{user_id}/clock:
+    post:
+      operationId: punchUser
+      tags: [Punch]
+      summary: Clock an employee in or out
+      description: |
+        Records one punch for the employee at the current time. Use it to
+        clock people in and out from your own system, such as a door reader
+        or an HR portal.
+
+        **In or out is decided by order.** This call does not say "in" or
+        "out". ClockIt pairs the day's punches in time order: the first is an
+        in, the next is an out, and so on. So call it once to clock in and
+        again to clock out.
+
+        **Time:** ClockIt stamps the punch with the server's current time,
+        turned into the employee's local time (the employee's own time zone if
+        set, else the site's). You cannot send a past or future time. In time
+        logs and reports the punch is listed under its work day: a punch made
+        before the start time of the employee's work hours template counts
+        toward the day before.
+
+        **No rule checks:** the punch skips the checks the ClockIt apps apply,
+        such as geofences, approved IPs and schedule rules. Make sure the
+        employee is allowed to punch before you call.
+
+        **How it shows in ClockIt:** these punches show with the punch type
+        `Teams` in time logs and reports.
+
+        **Body:** send `Content-Type: application/json`. The body itself is not
+        read, so an empty body or `{}` is fine. Any other content type returns
+        error `8001`. A body that is not valid JSON returns error `402`. The
+        JSON check runs before the API key check, so a bad body gets `402`
+        even with a wrong key.
+      parameters:
+        - $ref: "#/components/parameters/AppId"
+        - $ref: "#/components/parameters/UserIdPath"
+      requestBody:
+        required: true
+        description: |
+          The body is not read. Send an empty JSON object `{}`. What matters is
+          the `Content-Type: application/json` header, which is required even
+          with no body. A `charset` such as `; charset=utf-8` is allowed.
+        content:
+          application/json:
+            schema:
+              type: object
+            example: {}
+      responses:
+        "200":
+          description: The punch was saved.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [success]
+                    properties:
+                      success:
+                        type: boolean
+                        const: true
+              example:
+                data:
+                  success: true
+        "400":
+          description: |
+            The punch was not saved. See `code`.
+
+            - `8000`: the `Authorization` header is missing or not `Bearer <apiKey>`.
+            - `8001`: `Content-Type` is not `application/json`.
+            - `8003`: the App ID or key is wrong.
+            - `402`: the body is not valid JSON.
+            - `9003`: `user_id` is not a valid id.
+            - `101`: no employee has this id, or the employee's site was
+              deleted.
+            - `1020`: the employee's hire date is in the future.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                malformedHeader:
+                  $ref: "#/components/examples/MalformedHeader"
+                onlyJson:
+                  $ref: "#/components/examples/OnlyJsonSupported"
+                invalidAppId:
+                  $ref: "#/components/examples/InvalidAppId"
+                invalidJson:
+                  $ref: "#/components/examples/InvalidParameters"
+                invalidUserId:
+                  $ref: "#/components/examples/InvalidUserId"
+                notFound:
+                  $ref: "#/components/examples/NotFound"
+                futureHireDate:
+                  summary: Hire date in the future
+                  value:
+                    code: 1020
+                    httpStatusCode: 400
+                    message: "Your joining/hire date is set to a future date. Please contact your admin."
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+
+  /api/v1/app/{appId}/users/{user_id}/mobile/geofences:
+    get:
+      operationId: listUserGeofences
+      tags: [Access rules]
+      summary: List an employee's geofences
+      description: |
+        Returns the geofences of the employee's site. A geofence is an area
+        where the ClockIt mobile app lets the employee punch. Each one has a
+        name, a radius and a unit.
+
+        `accuracy` is the site's GPS accuracy setting in meters. It is the
+        same on every row.
+
+        An id with the right shape that matches no employee returns an empty
+        list, not an error.
+      parameters:
+        - $ref: "#/components/parameters/AppId"
+        - $ref: "#/components/parameters/UserIdPath"
+      responses:
+        "200":
+          description: The geofences of the employee's site. Empty if there are none.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Geofence"
+              example:
+                data:
+                  - description: "Warehouse A"
+                    radius: 100
+                    unit: "m"
+                    accuracy: 100
+                  - description: "Head Office"
+                    radius: 0.5
+                    unit: "mi"
+                    accuracy: 100
+        "400":
+          $ref: "#/components/responses/UserIdError"
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+
+  /api/v1/app/{appId}/users/{user_id}/web/ip_list:
+    get:
+      operationId: listUserApprovedIps
+      tags: [Access rules]
+      summary: List an employee's approved IP addresses
+      description: |
+        Returns the approved IP addresses and domain names of the employee's
+        site. When a site has approved IPs, the ClockIt web app only lets
+        employees punch from those networks.
+
+        Each row has either an `ip_address`, a `domain_name`, or both.
+
+        An id with the right shape that matches no employee returns an empty
+        list, not an error.
+      parameters:
+        - $ref: "#/components/parameters/AppId"
+        - $ref: "#/components/parameters/UserIdPath"
+      responses:
+        "200":
+          description: The approved IPs of the employee's site. Empty if there are none.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ApprovedIp"
+              example:
+                data:
+                  - description: "Office network"
+                    ip_address: "203.0.113.25"
+                    domain_name: null
+                  - description: "Branch VPN"
+                    ip_address: null
+                    domain_name: "vpn.example.com"
+        "400":
+          $ref: "#/components/responses/UserIdError"
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+
+  /api/v1/app/{appId}/basic_reports/attendance_report:
+    get:
+      operationId: getAttendanceReport
+      tags: [Reports]
+      summary: Get the attendance report
+      description: |
+        Returns one row per employee per day: worked, break and overtime time,
+        late arrival and early leaving, the first punch in and last punch out,
+        and a day status. Use it for payroll and attendance checks.
+
+        Rows are for active, tracked employees only.
+
+        **Status** is one of:
+
+        - `PRESENT`: a working day and the employee punched.
+        - `ABSENT`: a working day with no punches.
+        - `MISSING PUNCH`: the punches do not pair up, for example an in with
+          no out.
+        - `EDITED`: a manager approved a correction for this day.
+        - `WEEKEND`: no work was required that day.
+        - `null`: none of the above.
+
+        **Time zone:** `date`, `punched_in` and `punched_out` are in the
+        employee's local time. `punched_in` and `punched_out` are times only,
+        as `HH:mm`.
+
+        **Work day:** each row's `date` is a work day. A punch made before the
+        start time of the employee's work hours template counts toward the day
+        before. Example: with a template that starts at 22:00, a clock out at
+        06:00 on 2026-12-02 belongs to the `2026-12-01` row, so
+        `punched_out` on that row can be `06:00`.
+
+        **Range:** the server does not cap the range. Ask for 31 days or less
+        per call.
+
+        **Errors:** if the report cannot be built, this route returns `200`
+        with an empty `data` list instead of an error. A date sent in the
+        wrong order, such as `27-11-2026`, also returns an empty list.
+      parameters:
+        - $ref: "#/components/parameters/AppId"
+        - $ref: "#/components/parameters/StartDate"
+        - $ref: "#/components/parameters/EndDate"
+      responses:
+        "200":
+          description: One row per employee per day.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AttendanceRow"
+              example:
+                data:
+                  - date: "2026-11-27"
+                    user_id: "G0VAa"
+                    first_name: "Jane"
+                    last_name: "Doe"
+                    gender: "FEMALE"
+                    group_name: "Staff"
+                    template_name: "9 to 5:30"
+                    email: "jane.doe@example.com"
+                    employee_id: "EMP-1042"
+                    tags: []
+                    department_name: "Engineering"
+                    site_id: "VjV6j"
+                    site_name: "Head Office"
+                    manager_first_name: "Sam"
+                    manager_last_name: "Lee"
+                    manager_email: "sam.lee@example.com"
+                    total_duration_in_milliseconds: 43500000
+                    total_breakDuration_in_milliseconds: 3600000
+                    total_worked_duration_in_milliseconds: 43500000
+                    required_work_duration_in_milliseconds: 27000000
+                    total_direct_overtime_in_milliseconds: 16500000
+                    regular_work_duration_in_milliseconds: 27000000
+                    is_on_approved_business_travel: 0
+                    is_holiday: 0
+                    punched_in: "08:50"
+                    punched_out: "21:55"
+                    number_of_breaks: 0
+                    allowed_break_duration_in_milliseconds: 0
+                    excess_break_duration_in_milliseconds: 0
+                    late_by_in_milliseconds: 0
+                    early_by_in_milliseconds: 600000
+                    early_going_in_milliseconds: 0
+                    late_going_in_milliseconds: 15900000
+                    status: "PRESENT"
+                    leave_type_name: null
+                    number_of_leave_units_in_milliseconds: null
+        "400":
+          $ref: "#/components/responses/DateError"
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+
+  /api/v1/app/{appId}/holidays:
+    get:
+      operationId: listHolidays
+      tags: [Leave]
+      summary: List holidays
+      description: |
+        Returns the holidays of every site in your company that touch the date
+        range. A holiday is included if it starts inside the range, or if it
+        is already running on `start_date`.
+
+        Holidays belong to a site, so the same holiday can appear once per
+        site.
+
+        `holiday_from` and `holiday_to` are calendar dates, both included.
+
+        A date sent in the wrong order, such as `27-11-2026`, returns an empty
+        list.
+      parameters:
+        - $ref: "#/components/parameters/AppId"
+        - $ref: "#/components/parameters/StartDate"
+        - $ref: "#/components/parameters/EndDate"
+      responses:
+        "200":
+          description: Holidays that touch the range.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Holiday"
+              example:
+                data:
+                  - holiday_id: "jo6oB"
+                    holiday_name: "Diwali"
+                    holiday_from: "2026-10-20"
+                    holiday_to: "2026-10-22"
+                    site_id: "VjV6j"
+                    site_name: "Head Office"
+                  - holiday_id: "GdY7k"
+                    holiday_name: "Thanksgiving"
+                    holiday_from: "2026-11-26"
+                    holiday_to: "2026-11-26"
+                    site_id: "G1zRD"
+                    site_name: "New York Office"
+        "400":
+          $ref: "#/components/responses/DateError"
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+
+  /api/v1/app/{appId}/leave_requests:
+    get:
+      operationId: listLeaveRequests
+      tags: [Leave]
+      summary: List leave requests
+      description: |
+        Returns leave requests from active employees that touch the date
+        range. A request is included if it starts inside the range, or if it
+        is already running on `start_date`.
+
+        Requests of every status are returned: `pending`, `approved`,
+        `unapproved` (rejected) and `cancelled`. Filter on `status` yourself.
+
+        **Documents:** document links are signed links. Each link works for at
+        least 1 hour and stops working within 2 hours of your call. Download
+        the file right away if you need to keep it, or call again for a fresh
+        link.
+
+        A date sent in the wrong order, such as `27-11-2026`, returns an empty
+        list.
+      parameters:
+        - $ref: "#/components/parameters/AppId"
+        - $ref: "#/components/parameters/StartDate"
+        - $ref: "#/components/parameters/EndDate"
+      responses:
+        "200":
+          description: Leave requests that touch the range.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/LeaveRequest"
+              example:
+                data:
+                  - leave_request_id: "5LLd3"
+                    user_id: "eQ0RO"
+                    employee_id: "EMP-1042"
+                    first_name: "Jane"
+                    last_name: "Doe"
+                    email: "jane.doe@example.com"
+                    site_id: "VjV6j"
+                    site_name: "Head Office"
+                    department_name: "Engineering"
+                    tags: []
+                    leave_type_id: "xQ7r4"
+                    leave_type_name: "Annual Leave"
+                    leave_from: "2027-02-15"
+                    leave_to: "2027-02-16"
+                    status: "approved"
+                    comments: "<p>Family trip</p>"
+                    number_of_units: 2
+                    unit: "days"
+                    isHalfDay: false
+                    documents:
+                      - name: "ticket.pdf"
+                        url: "https://s3.us-east-1.amazonaws.com/cdn.clockit.io/leave-request/documents/ticket-1739276294554.pdf?X-Amz-Expires=7200&X-Amz-Signature=..."
+        "400":
+          $ref: "#/components/responses/DateError"
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+
+  /api/v1/app/{appId}/users/{user_id}/leave_balances:
+    get:
+      operationId: listUserLeaveBalances
+      tags: [Leave]
+      summary: List an employee's leave balances
+      description: |
+        Returns the employee's balance for each leave type that applies to
+        them and is set to show a balance.
+
+        **As of when:** the balance is worked out as of today. If the employee
+        has a last working date that is earlier than today, it is worked out
+        as of that date instead.
+
+        **The `date` parameter is not used.** It is accepted, but the balance
+        is the same whatever you send.
+
+        If `user_id` is not a valid id or matches no employee, this route
+        returns `200` with an empty list, not an error.
+      parameters:
+        - $ref: "#/components/parameters/AppId"
+        - $ref: "#/components/parameters/UserIdPath"
+        - name: date
+          in: query
+          required: false
+          description: Accepted but not used. The balance is always as of today, or the employee's last working date if that is earlier.
+          schema:
+            type: string
+            format: date
+          example: "2026-12-31"
+      responses:
+        "200":
+          description: One row per leave type. Empty if none apply.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/LeaveBalance"
+              example:
+                data:
+                  - user_id: "G0VAa"
+                    leave_type_id: "gap1x"
+                    name: "Casual Leave"
+                    description: "Short personal leave"
+                    unit: "days"
+                    balance: 22
+                  - user_id: "G0VAa"
+                    leave_type_id: "Kx4Lx"
+                    name: "Sick Leave"
+                    description: "Leave taken when sick"
+                    unit: "days"
+                    balance: 6.5
+                  - user_id: "G0VAa"
+                    leave_type_id: "G1NAD"
+                    name: "Hourly PTO"
+                    description: "Paid time off in hours"
+                    unit: "hours"
+                    balance: 48.5
+        "400":
+          $ref: "#/components/responses/AuthError"
+        "423":
+          $ref: "#/components/responses/AccountBlocked"
+
+components:
+  securitySchemes:
+    apiKey:
+      type: http
+      scheme: bearer
+      description: |
+        Your company API key, sent as `Authorization: Bearer <apiKey>`. Keys
+        look like `tick_...clockit.io`. The word `Bearer` must start with a
+        capital B and be followed by one space.
+
+  parameters:
+    AppId:
+      name: appId
+      in: path
+      required: true
+      description: |
+        Your App ID, shown next to your API key in ClockIt. It must belong to
+        the same company as the key, or you get error `8003`.
+      schema:
+        type: string
+        minLength: 5
+      example: Xk3pQ
+
+    UserIdPath:
+      name: user_id
+      in: path
+      required: true
+      description: |
+        The employee's id, as returned in `user_id` by the list routes. An id
+        with the wrong shape returns error `9003` on most routes.
+      schema:
+        type: string
+        minLength: 5
+      example: G0VAa
+
+    StartDate:
+      name: start_date
+      in: query
+      required: true
+      description: |
+        First day of the range, included, in the employee's local time. On
+        time log, check-in and report routes this is a work day: punches before
+        the template start time count toward the day before.
+        Send exactly `YYYY-MM-DD`. Missing or not a real date returns error
+        `9000`. Other formats can be misread, so do not rely on them.
+      schema:
+        type: string
+        format: date
+        pattern: "^\\d{4}-\\d{2}-\\d{2}$"
+      example: "2026-11-23"
+
+    EndDate:
+      name: end_date
+      in: query
+      required: true
+      description: |
+        Last day of the range, included. Send exactly `YYYY-MM-DD`. Missing or
+        not a real date returns error `9001`. Before `start_date` returns
+        error `9002`.
+      schema:
+        type: string
+        format: date
+        pattern: "^\\d{4}-\\d{2}-\\d{2}$"
+      example: "2026-11-29"
+
+    StartDateStrict:
+      name: start_date
+      in: query
+      required: true
+      description: |
+        First day of the range, included. Must be exactly `YYYY-MM-DD`, such
+        as `2026-11-23`. Anything else returns error `9000`.
+      schema:
+        type: string
+        format: date
+        pattern: "^\\d{4}-\\d{2}-\\d{2}$"
+      example: "2026-11-23"
+
+    EndDateStrict31:
+      name: end_date
+      in: query
+      required: true
+      description: |
+        Last day of the range, included. Must be exactly `YYYY-MM-DD`, or you
+        get error `9001`. Must not be before `start_date` (error `9002`). The
+        range can be at most 31 days, counting both ends (error `9004`).
+      schema:
+        type: string
+        format: date
+        pattern: "^\\d{4}-\\d{2}-\\d{2}$"
+      example: "2026-11-29"
+
+  schemas:
+    Error:
+      type: object
+      description: The body of every error response.
+      required: [code, httpStatusCode, message]
+      properties:
+        code:
+          type: integer
+          description: ClockIt's error code. Use this in your code.
+          example: 9000
+        httpStatusCode:
+          type: integer
+          description: The same value as the HTTP status of the response.
+          example: 400
+        message:
+          type: string
+          description: A plain English message. It can change, so do not match on it.
+          example: Please provide a valid start date.
+
+    Date:
+      type: string
+      format: date
+      description: |
+        A day in the employee's local time, as `YYYY-MM-DD`. On time log,
+        check-in and attendance report rows this is a work day: punches and
+        check-ins made before the start time of the employee's work hours
+        template count toward the day before.
+      example: "2026-11-27"
+
+    LocalDateTime:
+      type: string
+      description: |
+        A local wall clock time in the employee's time zone, as
+        `YYYY-MM-DD HH:mm:ss`. It has no time zone offset.
+      pattern: "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$"
+      example: "2026-11-27 08:50:00"
+
+    Tags:
+      type: array
+      description: Labels an admin put on the employee. Empty if there are none.
+      items:
+        type: string
+      example: ["Full time", "Remote"]
+
+    PunchType:
+      type: string
+      description: |
+        Where the punch came from. Known values: `Biometric`, `Android`,
+        `iOS`, `Web`, `Corrected`, `Slack`, `Android Kiosk`, `iOS Kiosk`,
+        `Auto Punch`, `Teams`, `Hangouts`, `Zoom`, `Desktop`,
+        `Schedule Auto Clock-In`, `Schedule Auto Clock-Out`, `Google Chat`,
+        `Geofence Exit`, `Geofence Entry`. Punches made with this API show as
+        `Teams`.
+      example: Biometric
+
+    Punch:
+      type: object
+      required: [type, date, latitude, longitude]
+      properties:
+        type:
+          $ref: "#/components/schemas/PunchType"
+        date:
+          $ref: "#/components/schemas/LocalDateTime"
+        latitude:
+          type: [number, "null"]
+          description: Where the punch was made. `null` if no location was sent.
+          example: 25.1296839
+        longitude:
+          type: [number, "null"]
+          description: Where the punch was made. `null` if no location was sent.
+          example: 55.40099
+
+    EmployeeBase:
+      type: object
+      properties:
+        employee_id:
+          type: [string, "null"]
+          description: Your own employee number, if an admin set one.
+          example: EMP-1042
+        first_name:
+          type: string
+          example: Jane
+        last_name:
+          type: [string, "null"]
+          example: Doe
+        email:
+          type: [string, "null"]
+          example: jane.doe@example.com
+        site_name:
+          type: [string, "null"]
+          description: The name of the employee's site.
+          example: Head Office
+        department_name:
+          type: [string, "null"]
+          description: The name of the employee's department.
+          example: Engineering
+
+    DayLogFields:
+      type: object
+      properties:
+        template_name:
+          type: [string, "null"]
+          description: The work hours template that applied to this employee on this day.
+          example: 9 to 5:30
+        tags:
+          $ref: "#/components/schemas/Tags"
+        punched_in:
+          description: The first punch in of the day, after rounding rules. `null` if there is none.
+          oneOf:
+            - $ref: "#/components/schemas/LocalDateTime"
+            - type: "null"
+        punched_out:
+          description: The last punch out of the day, after rounding rules. `null` if there is none.
+          oneOf:
+            - $ref: "#/components/schemas/LocalDateTime"
+            - type: "null"
+        punches:
+          type: array
+          description: Every punch of the day in time order. They alternate in, out, in, out.
+          items:
+            $ref: "#/components/schemas/Punch"
+
+    EmployeeDayLog:
+      description: One employee's punches and totals for one day.
+      allOf:
+        - type: object
+          required: [user_id]
+          properties:
+            user_id:
+              type: string
+              description: The employee's id.
+              example: G0VAa
+        - $ref: "#/components/schemas/EmployeeBase"
+        - $ref: "#/components/schemas/DayLogFields"
+        - type: object
+          properties:
+            total_worked_duration_in_milliseconds:
+              type: integer
+              description: Time worked, not counting breaks.
+              example: 43500000
+            total_break_duration_in_milliseconds:
+              type: integer
+              description: Time spent on breaks.
+              example: 3600000
+            total_duration_in_milliseconds:
+              type: integer
+              description: Worked time plus break time.
+              example: 47100000
+            total_required_work_duration_in_milliseconds:
+              type: integer
+              description: The work time the employee's template expects for this day. `0` on a day off.
+              example: 27000000
+            total_direct_overtime_in_milliseconds:
+              type: integer
+              description: Worked time above the required time for this day.
+              example: 16500000
+
+    SingleEmployeeDayLog:
+      description: |
+        One employee's punches for one day. Note the id field is `userId`
+        here, and there are no duration fields.
+      allOf:
+        - type: object
+          required: [userId]
+          properties:
+            userId:
+              type: string
+              description: The employee's id. Same value as `user_id` on other routes.
+              example: G0VAa
+        - $ref: "#/components/schemas/EmployeeBase"
+        - $ref: "#/components/schemas/DayLogFields"
+
+    Checkin:
+      type: object
+      properties:
+        checkin_id:
+          type: string
+          description: The check-in's id.
+          example: J15gD
+        checkin_date:
+          description: When the employee checked in.
+          oneOf:
+            - $ref: "#/components/schemas/LocalDateTime"
+            - type: "null"
+        checkin_description:
+          type: [string, "null"]
+          description: The note the employee typed.
+          example: Visited Acme warehouse
+        checkin_latitude:
+          type: [number, "null"]
+          example: 25.1296839
+        checkin_longitude:
+          type: [number, "null"]
+          example: 55.40099
+        checkin_accuracy:
+          type: [number, "null"]
+          description: GPS accuracy of the check-in location, in meters.
+          example: 100
+        checkout_date:
+          description: When the employee checked out. `null` if they have not.
+          oneOf:
+            - $ref: "#/components/schemas/LocalDateTime"
+            - type: "null"
+        checkout_latitude:
+          type: [number, "null"]
+          example: null
+        checkout_longitude:
+          type: [number, "null"]
+          example: null
+        checkout_accuracy:
+          type: [number, "null"]
+          description: GPS accuracy of the check-out location, in meters.
+          example: null
+        photos:
+          type: array
+          description: Signed photo links. Each link works for at least 1 hour and stops working within 2 hours of your call.
+          items:
+            type: string
+            format: uri
+
+    EmployeeDayCheckins:
+      description: One employee's check-ins for one day.
+      allOf:
+        - type: object
+          required: [user_id, checkins]
+          properties:
+            user_id:
+              type: string
+              example: G02Aa
+        - $ref: "#/components/schemas/EmployeeBase"
+        - type: object
+          properties:
+            template_name:
+              type: [string, "null"]
+              description: The work hours template that applied on this day.
+            tags:
+              $ref: "#/components/schemas/Tags"
+            checkins:
+              type: array
+              description: The check-ins made this day. Empty if there are none.
+              items:
+                $ref: "#/components/schemas/Checkin"
+
+    SchedulePunch:
+      type: object
+      required: [type, status, date]
+      properties:
+        type:
+          $ref: "#/components/schemas/PunchType"
+        status:
+          type: string
+          enum: [IN, OUT]
+          description: Whether this punch is an in or an out for the shift.
+        date:
+          $ref: "#/components/schemas/LocalDateTime"
+
+    ProjectTimeLog:
+      type: object
+      properties:
+        project_name:
+          type: [string, "null"]
+          example: Website redesign
+        job_code:
+          type: [string, "null"]
+          example: WEB-01
+        description:
+          type: [string, "null"]
+          example: Homepage layout
+        is_billable:
+          type: boolean
+          example: true
+        start_date:
+          $ref: "#/components/schemas/LocalDateTime"
+        end_date:
+          description: When the log ended. `null` if it is still running.
+          oneOf:
+            - $ref: "#/components/schemas/LocalDateTime"
+            - type: "null"
+        duration_in_milliseconds:
+          type: [integer, "null"]
+          example: 10800000
+
+    Schedule:
+      type: object
+      properties:
+        schedule_id:
+          type: string
+          description: The id of this shift assignment.
+          example: xnlMO
+        date:
+          $ref: "#/components/schemas/Date"
+        name:
+          type: [string, "null"]
+          description: The shift name.
+          example: Day shift
+        start_time:
+          $ref: "#/components/schemas/LocalDateTime"
+        end_time:
+          description: Shift end. Can be on the next day for overnight shifts.
+          allOf:
+            - $ref: "#/components/schemas/LocalDateTime"
+        clock_in:
+          description: The first in punch for this shift. `null` if none.
+          oneOf:
+            - $ref: "#/components/schemas/LocalDateTime"
+            - type: "null"
+        clock_out:
+          description: The last out punch for this shift. `null` if none yet.
+          oneOf:
+            - $ref: "#/components/schemas/LocalDateTime"
+            - type: "null"
+        punches:
+          type: array
+          items:
+            $ref: "#/components/schemas/SchedulePunch"
+        total_work_duration_in_milliseconds:
+          type: integer
+          description: Time worked on this shift. Keeps counting up to now while the employee is still clocked in.
+          example: 29040000
+        total_break_duration_in_milliseconds:
+          type: integer
+          example: 0
+        project_time_logs:
+          type: array
+          description: Project time logged during this shift. Empty if none.
+          items:
+            $ref: "#/components/schemas/ProjectTimeLog"
+        total_project_time_log_duration_in_milliseconds:
+          type: integer
+          example: 10800000
+
+    EmployeeSchedules:
+      allOf:
+        - type: object
+          required: [user_id, schedules]
+          properties:
+            user_id:
+              type: string
+              example: G0VAa
+        - $ref: "#/components/schemas/EmployeeBase"
+        - type: object
+          properties:
+            schedules:
+              type: array
+              description: The shifts in the range, by day. Empty if the employee has none.
+              items:
+                $ref: "#/components/schemas/Schedule"
+
+    Site:
+      type: object
+      required: [site_id, name, timezone]
+      properties:
+        site_id:
+          type: string
+          example: VjV6j
+        name:
+          type: string
+          example: Head Office
+        timezone:
+          type: [string, "null"]
+          description: The site's time zone label, with its UTC offset.
+          example: (UTC+04:00) Abu Dhabi, Muscat
+
+    Department:
+      type: object
+      required: [department_id, name, site_id]
+      properties:
+        department_id:
+          type: string
+          example: gap1x
+        name:
+          type: string
+          example: Engineering
+        site_id:
+          type: string
+          description: The site this department belongs to.
+          example: VjV6j
+
+    Geofence:
+      type: object
+      properties:
+        description:
+          type: [string, "null"]
+          description: The geofence name.
+          example: Warehouse A
+        radius:
+          type: number
+          description: The size of the area around the center point, in `unit`.
+          example: 100
+        unit:
+          type: string
+          enum: [m, mi]
+          description: "`m` for meters, `mi` for miles."
+        accuracy:
+          type: number
+          description: The site's GPS accuracy setting, in meters.
+          example: 100
+
+    ApprovedIp:
+      type: object
+      properties:
+        description:
+          type: [string, "null"]
+          example: Office network
+        ip_address:
+          type: [string, "null"]
+          example: 203.0.113.25
+        domain_name:
+          type: [string, "null"]
+          example: null
+
+    AttendanceRow:
+      type: object
+      properties:
+        date:
+          $ref: "#/components/schemas/Date"
+        user_id:
+          type: string
+          example: G0VAa
+        first_name:
+          type: string
+          example: Jane
+        last_name:
+          type: [string, "null"]
+          example: Doe
+        gender:
+          type: [string, "null"]
+          enum: [MALE, FEMALE, null]
+        group_name:
+          type: [string, "null"]
+          description: The employee's permission group.
+          example: Staff
+        template_name:
+          type: [string, "null"]
+          description: The work hours template for this day.
+        email:
+          type: [string, "null"]
+        employee_id:
+          type: [string, "null"]
+        tags:
+          $ref: "#/components/schemas/Tags"
+        department_name:
+          type: [string, "null"]
+        site_id:
+          type: string
+        site_name:
+          type: [string, "null"]
+        manager_first_name:
+          type: [string, "null"]
+          description: First name of the person this employee reports to.
+        manager_last_name:
+          type: [string, "null"]
+        manager_email:
+          type: [string, "null"]
+        total_duration_in_milliseconds:
+          type: integer
+          description: Same value as `total_worked_duration_in_milliseconds`. It does not add break time.
+        total_breakDuration_in_milliseconds:
+          type: integer
+          description: Time spent on breaks. Note the mixed case in the name.
+        total_worked_duration_in_milliseconds:
+          type: integer
+          description: Time worked, not counting breaks.
+        required_work_duration_in_milliseconds:
+          type: integer
+          description: The work time the template expects for this day.
+        total_direct_overtime_in_milliseconds:
+          type: integer
+          description: Worked time above the required time.
+        regular_work_duration_in_milliseconds:
+          type: integer
+          description: Worked time up to the required time. Equals the required time when there is overtime.
+        is_on_approved_business_travel:
+          type: integer
+          enum: [0, 1]
+          description: "`1` if the employee was on approved business travel this day."
+        is_holiday:
+          type: integer
+          enum: [0, 1]
+          description: "`1` if this day is a holiday for the employee's site."
+        punched_in:
+          type: [string, "null"]
+          description: First punch in, local time, as `HH:mm`. `null` if none.
+          example: "08:50"
+        punched_out:
+          type: [string, "null"]
+          description: Last punch out, local time, as `HH:mm`. `null` if none.
+          example: "21:55"
+        number_of_breaks:
+          type: integer
+        allowed_break_duration_in_milliseconds:
+          type: integer
+          description: The break time the template allows.
+        excess_break_duration_in_milliseconds:
+          type: integer
+          description: Break time above the allowed break time.
+        late_by_in_milliseconds:
+          type: integer
+          description: How late the first punch in was, rounded to the minute. `0` if on time.
+        early_by_in_milliseconds:
+          type: integer
+          description: How early the first punch in was, rounded to the minute.
+        early_going_in_milliseconds:
+          type: integer
+          description: How early the last punch out was, rounded to the minute.
+        late_going_in_milliseconds:
+          type: integer
+          description: How late the last punch out was, rounded to the minute.
+        status:
+          type: [string, "null"]
+          enum: [PRESENT, ABSENT, MISSING PUNCH, EDITED, WEEKEND, null]
+          description: The day status. See the route description.
+        leave_type_name:
+          type: [string, "null"]
+          description: |
+            Meant to name the leave type on a leave day. It is `null` on every
+            row in current responses, even on approved leave days. Use
+            "List leave requests" to find leave.
+        number_of_leave_units_in_milliseconds:
+          type: [integer, "null"]
+          description: |
+            Meant to give the leave taken this day. It is `null` on every row in
+            current responses. Use "List leave requests" to find
+            leave.
+
+    Holiday:
+      type: object
+      properties:
+        holiday_id:
+          type: string
+          example: jo6oB
+        holiday_name:
+          type: string
+          example: Diwali
+        holiday_from:
+          $ref: "#/components/schemas/Date"
+        holiday_to:
+          $ref: "#/components/schemas/Date"
+        site_id:
+          type: string
+          description: The site this holiday applies to.
+        site_name:
+          type: string
+
+    LeaveDocument:
+      type: object
+      properties:
+        name:
+          type: string
+          example: ticket.pdf
+        url:
+          type: string
+          format: uri
+          description: Signed link to the file. It works for at least 1 hour and stops working within 2 hours of your call.
+
+    LeaveRequest:
+      type: object
+      properties:
+        leave_request_id:
+          type: string
+          example: 5LLd3
+        user_id:
+          type: string
+          example: eQ0RO
+        employee_id:
+          type: [string, "null"]
+        first_name:
+          type: string
+        last_name:
+          type: [string, "null"]
+        email:
+          type: [string, "null"]
+        site_id:
+          type: string
+        site_name:
+          type: string
+        department_name:
+          type: [string, "null"]
+        tags:
+          $ref: "#/components/schemas/Tags"
+        leave_type_id:
+          type: string
+          example: xQ7r4
+        leave_type_name:
+          type: string
+          example: Annual Leave
+        leave_from:
+          $ref: "#/components/schemas/Date"
+        leave_to:
+          $ref: "#/components/schemas/Date"
+        status:
+          type: string
+          enum: [pending, approved, unapproved, cancelled]
+          description: "`unapproved` means a manager rejected it."
+        comments:
+          type: [string, "null"]
+          description: The manager's comment. It can contain HTML tags such as `<p>`.
+        number_of_units:
+          type: number
+          description: How much leave the request uses, in `unit`.
+          example: 2
+        unit:
+          type: string
+          enum: [days, hours]
+        isHalfDay:
+          type: boolean
+          description: "`true` if this is a half day request. Note the camel case name."
+        documents:
+          type: array
+          description: Files attached to the request. Empty if none.
+          items:
+            $ref: "#/components/schemas/LeaveDocument"
+
+    LeaveBalance:
+      type: object
+      properties:
+        user_id:
+          type: string
+          example: G0VAa
+        leave_type_id:
+          type: string
+          example: Kx4Lx
+        name:
+          type: string
+          description: The leave type name.
+          example: Sick Leave
+        description:
+          type: [string, "null"]
+        unit:
+          type: string
+          enum: [days, hours]
+        balance:
+          type: number
+          description: Leave left, in `unit`. Can have decimals. Can be negative if the leave type allows it.
+          example: 6.5
+
+  examples:
+    MalformedHeader:
+      summary: Missing or malformed Authorization header
+      value:
+        code: 8000
+        httpStatusCode: 400
+        message: Malformed auth header. Please ensure you have attached your API key with the Authorization header.
+    OnlyJsonSupported:
+      summary: Content-Type is not application/json
+      value:
+        code: 8001
+        httpStatusCode: 400
+        message: Please ensure that the Content-Type is set to application/json.
+    InvalidAppId:
+      summary: Wrong App ID or API key
+      value:
+        code: 8003
+        httpStatusCode: 400
+        message: Invalid App ID. Please ensure that you have attached a valid App ID/API Key.
+    InvalidStartDate:
+      summary: Missing or bad start_date
+      value:
+        code: 9000
+        httpStatusCode: 400
+        message: Please provide a valid start date.
+    InvalidEndDate:
+      summary: Missing or bad end_date
+      value:
+        code: 9001
+        httpStatusCode: 400
+        message: Please provide a valid end date.
+    EndBeforeStart:
+      summary: end_date is before start_date
+      value:
+        code: 9002
+        httpStatusCode: 400
+        message: The end date cannot be before the start date.
+    InvalidUserId:
+      summary: Bad user_id
+      value:
+        code: 9003
+        httpStatusCode: 400
+        message: Please provide a valid user ID.
+    DateRangeTooLarge:
+      summary: Range longer than 31 days
+      value:
+        code: 9004
+        httpStatusCode: 400
+        message: The date range cannot be longer than 31 days.
+    InvalidSiteId:
+      summary: Bad site_id
+      value:
+        code: 9005
+        httpStatusCode: 400
+        message: Please provide a valid site ID.
+    InvalidDepartmentId:
+      summary: Bad department_id
+      value:
+        code: 9006
+        httpStatusCode: 400
+        message: Please provide a valid department ID.
+    InvalidPageSize:
+      summary: Bad page_size
+      value:
+        code: 9007
+        httpStatusCode: 400
+        message: Please provide a valid page size.
+    InvalidCursor:
+      summary: Bad cursor
+      value:
+        code: 9008
+        httpStatusCode: 400
+        message: Please provide a valid cursor.
+    NotFound:
+      summary: Request could not be completed
+      value:
+        code: 101
+        httpStatusCode: 400
+        message: Resource not found
+    InvalidParameters:
+      summary: Body is not valid JSON (any route, checked before the key)
+      value:
+        code: 402
+        httpStatusCode: 400
+        message: Invalid parameters.
+
+  responses:
+    AuthError:
+      description: |
+        The key or App ID was rejected.
+
+        - `8000`: the `Authorization` header is missing or is not
+          `Bearer <apiKey>`.
+        - `8003`: the App ID or key is wrong, deleted or turned off, or they
+          belong to different companies.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            malformedHeader:
+              $ref: "#/components/examples/MalformedHeader"
+            invalidAppId:
+              $ref: "#/components/examples/InvalidAppId"
+
+    UserIdError:
+      description: |
+        The request was rejected. See `code`.
+
+        - `8000`, `8003`: bad auth header, App ID or key.
+        - `9003`: `user_id` is not a valid id.
+        - `101`: something failed while ClockIt read the data.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            malformedHeader:
+              $ref: "#/components/examples/MalformedHeader"
+            invalidAppId:
+              $ref: "#/components/examples/InvalidAppId"
+            invalidUserId:
+              $ref: "#/components/examples/InvalidUserId"
+            notFound:
+              $ref: "#/components/examples/NotFound"
+
+    DateError:
+      description: |
+        The request was rejected. See `code`.
+
+        - `8000`, `8003`: bad auth header, App ID or key.
+        - `9000`: `start_date` missing or not a real date.
+        - `9001`: `end_date` missing or not a real date.
+        - `9002`: `end_date` is before `start_date`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            malformedHeader:
+              $ref: "#/components/examples/MalformedHeader"
+            invalidAppId:
+              $ref: "#/components/examples/InvalidAppId"
+            invalidStartDate:
+              $ref: "#/components/examples/InvalidStartDate"
+            invalidEndDate:
+              $ref: "#/components/examples/InvalidEndDate"
+            endBeforeStart:
+              $ref: "#/components/examples/EndBeforeStart"
+
+    AccountBlocked:
+      description: |
+        Your ClockIt company is blocked, usually because billing is overdue.
+        Every route returns this until an admin fixes billing in ClockIt.
+        The fields come in a different order than other errors, but they are
+        the same three fields.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            httpStatusCode: 423
+            code: 1
+            message: You account is currently blocked. Please contact your admin.
+
+    InternalError:
+      description: Something failed on the server. Try again later.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: 9009
+            httpStatusCode: 500
+            message: Something went wrong while processing the request. Please try again later.

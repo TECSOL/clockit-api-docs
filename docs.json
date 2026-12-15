@@ -1,0 +1,100 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "version": 2,
+  "name": "ClockIt API",
+  "colors": {
+    "primary": "#2563EB",
+    "light": "#447AEE",
+    "dark": "#1D4ED8"
+  },
+  "background": {
+    "color": {
+      "light": "#FFFFFF",
+      "dark": "#111827"
+    }
+  },
+  "favicon": "/favicon.ico",
+  "logo": {
+    "light": "/logo/light.png",
+    "dark": "/logo/dark.png",
+    "href": "https://get.clockit.io"
+  },
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Guides",
+        "groups": [
+          {
+            "group": "Get started",
+            "pages": [
+              "index",
+              "quickstart"
+            ]
+          },
+          {
+            "group": "Core concepts",
+            "pages": [
+              "authentication",
+              "dates-and-times",
+              "errors"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API reference",
+        "openapi": "api-reference/openapi.yaml"
+      },
+      {
+        "tab": "Zapier",
+        "groups": [
+          {
+            "group": "Zapier integration",
+            "pages": [
+              "zapier/overview",
+              "zapier/authentication"
+            ]
+          },
+          {
+            "group": "Zapier API reference",
+            "openapi": {
+              "source": "zapier/openapi.yaml",
+              "directory": "zapier/api-reference"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "navbar": {
+    "links": [
+      {
+        "label": "Support",
+        "href": "mailto:hello@clockit.io"
+      }
+    ],
+    "primary": {
+      "type": "button",
+      "label": "Open ClockIt",
+      "href": "https://app.clockit.io"
+    }
+  },
+  "contextual": {
+    "options": [
+      "copy",
+      "view"
+    ]
+  },
+  "footer": {
+    "socials": {
+      "x": "https://x.com/clockitio",
+      "github": "https://github.com/TECSOL",
+      "linkedin": "https://www.linkedin.com/company/clock-it",
+      "facebook": "https://www.facebook.com/clockitio/",
+      "instagram": "https://www.instagram.com/clockit.io",
+      "youtube": "https://www.youtube.com/@clockit-app",
+      "reddit": "https://www.reddit.com/r/ClockIt/"
+    }
+  }
+}

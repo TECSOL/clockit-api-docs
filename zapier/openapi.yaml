@@ -1,0 +1,1451 @@
+openapi: 3.1.0
+
+info:
+  title: ClockIt Zapier API (v2)
+  version: "2.0.0"
+  description: |
+    The routes behind the ClockIt app on Zapier. ClockIt is the OAuth 2.0
+    provider and Zapier is the client.
+
+    **How the pieces fit**
+
+    - Zapier sends the user's browser to `GET /api/v2/zapier/oauth/authorize`.
+      The user signs in to ClockIt and clicks **Approve**.
+    - ClockIt sends the browser back to Zapier with a one-time `code`.
+    - Zapier swaps the code for tokens at `POST /api/v2/zapier/oauth/token`.
+    - Zapier calls the data routes with `Authorization: Bearer <access_token>`.
+    - When a data route answers `401`, Zapier gets a new access token with
+      the refresh token and tries again.
+
+    **Whose data you get**
+
+    Every data route acts as the ClockIt user who approved the connection.
+    You always get data from that user's company only. There is no company
+    id or user id to pass for this. ClockIt reads it from the token.
+
+    **Errors**
+
+    OAuth and data routes answer with an OAuth style body:
+    `{"error": "...", "error_description": "..."}`. Check `error` in your
+    code, not the text. A few errors from shared ClockIt checks use the
+    ClockIt body instead: `{"code": 1, "httpStatusCode": 423, "message": "..."}`.
+    Each route lists which one it sends.
+  contact:
+    name: ClockIt support
+    email: hello@clockit.io
+
+servers:
+  - url: https://api.clockit.io
+    description: Production
+
+security:
+  - zapierOAuth: []
+
+tags:
+  - name: OAuth
+    description: Connect a ClockIt user to Zapier and get tokens.
+  - name: Account
+    description: Who the connection belongs to. Zapier uses it to test the connection.
+  - name: Reports
+    description: One row per employee per day, with hours, punches and leave.
+  - name: Employees
+    description: Find employees. Also fills the Employees dropdown.
+  - name: Organization
+    description: Sites, departments and managers. These fill the report filter dropdowns.
+
+paths:
+  /api/v2/zapier/oauth/authorize:
+    get:
+      operationId: authorize
+      tags: [OAuth]
+      summary: Start the connection (browser)
+      description: |
+        Open this URL in the user's browser. It is not a JSON API call.
+
+        ClockIt checks the request, in this order:
+
+        1. `response_type` is `code`.
+        2. `client_id` is ClockIt's Zapier client id.
+        3. `redirect_uri` is on the allow list. It must match exactly. A
+           longer or shorter URL is rejected.
+        4. `state` is there.
+        5. If you send `code_challenge`, `code_challenge_method` is `S256`.
+
+        **If all checks pass**, ClockIt answers `302` and sends the browser to
+        the ClockIt sign-in page. After the user signs in and clicks
+        **Approve**, the browser lands on your `redirect_uri` with `code` and
+        your `state`. See the Zapier authentication guide for every step.
+
+        **If a check fails**, ClockIt shows an error page (status `200`, HTML)
+        with the reason. It does **not** send the browser back to
+        `redirect_uri`, because that URL could not be trusted.
+      security: []
+      parameters:
+        - name: response_type
+          in: query
+          required: true
+          description: Must be `code`.
+          schema:
+            type: string
+            enum: [code]
+        - name: client_id
+          in: query
+          required: true
+          description: ClockIt's client id for the Zapier app. ClockIt has one Zapier client. There is no sign-up for new clients.
+          schema:
+            type: string
+          example: YOUR_CLIENT_ID
+        - name: redirect_uri
+          in: query
+          required: true
+          description: |
+            Where ClockIt sends the browser at the end. It must exactly match
+            an entry on ClockIt's allow list. In production the list has one
+            entry: `https://zapier.com/dashboard/auth/oauth/return/App244969CLIAPI/`.
+          schema:
+            type: string
+            format: uri
+          example: https://zapier.com/dashboard/auth/oauth/return/App244969CLIAPI/
+        - name: state
+          in: query
+          required: true
+          description: |
+            Any value you make up. ClockIt sends it back unchanged on both
+            **Approve** and **Deny**, so you can match the reply to the
+            request. A missing `state` is an error.
+          schema:
+            type: string
+          example: st123
+        - name: scope
+          in: query
+          required: false
+          description: |
+            Optional. ClockIt stores it and returns it in the token reply. No
+            route checks it, so it does not change what the token can read.
+            If you leave it out, the token reply says `profile`.
+          schema:
+            type: string
+        - name: code_challenge
+          in: query
+          required: false
+          description: |
+            Optional PKCE challenge. If you send it, you must also send
+            `code_verifier` when you swap the code for tokens.
+          schema:
+            type: string
+        - name: code_challenge_method
+          in: query
+          required: false
+          description: Must be `S256` when you send `code_challenge`.
+          schema:
+            type: string
+            enum: [S256]
+      responses:
+        "302":
+          description: |
+            The request is valid. The browser goes to the ClockIt sign-in page.
+          headers:
+            Location:
+              description: The ClockIt sign-in page, with the request packed into a `zapier_state` value.
+              schema:
+                type: string
+              example: https://portal.clockit.io/#/login?oauth=clockit_zapier_v2&zapier_state=eyJjc3JmIjoi...
+        "200":
+          description: |
+            A check failed. ClockIt shows an HTML page titled
+            "Authorization Error" with one of these messages:
+
+            | Problem | Message |
+            |---|---|
+            | `response_type` missing or not `code` | response_type must be "code". |
+            | Wrong `client_id` | Unknown client_id. |
+            | `redirect_uri` not on the list | redirect_uri is not registered for this client. |
+            | No `state` | state is required. |
+            | `code_challenge_method` not `S256` | code_challenge_method must be S256. |
+          content:
+            text/html:
+              schema:
+                type: string
+
+  /api/v2/zapier/oauth/token:
+    post:
+      operationId: token
+      tags: [OAuth]
+      summary: Get or refresh tokens
+      description: |
+        One URL for both grants. `grant_type` picks which one runs.
+
+        - **`authorization_code`** swaps the one-time code for an access token
+          and a refresh token.
+        - **`refresh_token`** swaps a refresh token for a new pair.
+
+        **How the client signs in**
+
+        Send `client_id` and `client_secret` in the body. A header such as
+        `Authorization: Basic ...` is not read. Keep the secret on your
+        server.
+
+        **Code rules**
+
+        - A code works once. A second try fails with `invalid_grant`.
+        - A code lasts 60 seconds.
+        - `redirect_uri` must be the same one you sent to authorize.
+
+        **Refresh rules**
+
+        - Every refresh gives you a **new** refresh token and deletes the old
+          one. Save the new one. The old one fails with `invalid_grant`.
+        - A refresh token lasts 30 days from when it was made.
+        - If two refreshes of the same token arrive within 10 seconds, the
+          second fails with `invalid_grant` and asks you to retry.
+
+        **Why errors are 400, never 401**
+
+        Zapier treats `401` as "refresh and retry". If a bad client secret
+        gave `401`, Zapier would loop. So every client or grant problem here
+        is `400`.
+
+        Replies carry `Cache-Control: no-store`, so no cache keeps a token.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/AuthorizationCodeGrant"
+                - $ref: "#/components/schemas/RefreshTokenGrant"
+            examples:
+              authorizationCode:
+                summary: Swap a code
+                value:
+                  grant_type: authorization_code
+                  client_id: YOUR_CLIENT_ID
+                  client_secret: YOUR_CLIENT_SECRET
+                  code: YOUR_AUTHORIZATION_CODE
+                  redirect_uri: https://zapier.com/dashboard/auth/oauth/return/App244969CLIAPI/
+              refreshToken:
+                summary: Refresh
+                value:
+                  grant_type: refresh_token
+                  client_id: YOUR_CLIENT_ID
+                  client_secret: YOUR_CLIENT_SECRET
+                  refresh_token: YOUR_REFRESH_TOKEN
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/AuthorizationCodeGrant"
+                - $ref: "#/components/schemas/RefreshTokenGrant"
+      responses:
+        "200":
+          description: New tokens.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenResponse"
+              example:
+                token_type: bearer
+                access_token: YOUR_ACCESS_TOKEN
+                refresh_token: YOUR_REFRESH_TOKEN
+                expires_in: 3600
+                scope: profile
+        "400":
+          description: |
+            The request was refused. The body is an OAuth error:
+
+            | `error` | When |
+            |---|---|
+            | `unsupported_grant_type` | `grant_type` is missing or not one of the two values. |
+            | `invalid_client` | `client_id` or `client_secret` is wrong or missing. Checked first. |
+            | `invalid_request` | `code` or `refresh_token` is missing. |
+            | `invalid_grant` | The code is unknown, used, expired (60 s), for another `redirect_uri` or client, or the PKCE `code_verifier` does not match. The refresh token is unknown, used, expired (30 days) or in a refresh that is still running. |
+
+            If you send `Content-Type: application/json` with a body that is
+            not valid JSON, the check runs before this route and you get the
+            ClockIt body instead: `{"code": 402, "httpStatusCode": 400,
+            "message": "Invalid parameters."}`.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/OAuthError"
+                  - $ref: "#/components/schemas/ClockItError"
+              examples:
+                invalidClient:
+                  summary: Wrong client secret
+                  value:
+                    error: invalid_client
+                    error_description: Client authentication failed.
+                usedCode:
+                  summary: Code used twice
+                  value:
+                    error: invalid_grant
+                    error_description: Authorization code is invalid or has already been used.
+                expiredCode:
+                  summary: Code older than 60 seconds
+                  value:
+                    error: invalid_grant
+                    error_description: Authorization code has expired.
+                wrongRedirect:
+                  summary: Different redirect_uri
+                  value:
+                    error: invalid_grant
+                    error_description: redirect_uri does not match the one used at authorization.
+                rotatedRefresh:
+                  summary: Refresh token already used
+                  value:
+                    error: invalid_grant
+                    error_description: Refresh token is invalid, expired or already rotated.
+                badGrant:
+                  summary: Unknown grant_type
+                  value:
+                    error: unsupported_grant_type
+                    error_description: grant_type must be "authorization_code" or "refresh_token".
+                badJson:
+                  summary: Body is not valid JSON
+                  value:
+                    code: 402
+                    httpStatusCode: 400
+                    message: Invalid parameters.
+        "500":
+          description: ClockIt could not save or read the token. Try again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OAuthError"
+              example:
+                error: server_error
+                error_description: Could not issue tokens.
+
+  /api/v2/zapier/me:
+    get:
+      operationId: getMe
+      tags: [Account]
+      summary: Get the connected user
+      description: |
+        Returns the ClockIt user who approved the connection.
+
+        - It is cheap, so Zapier uses it to test the connection.
+        - Zapier labels the connection with `name` and `email`.
+      responses:
+        "200":
+          description: The connected user.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+              example:
+                id: 4821
+                name: Jane Doe
+                email: jane.doe@example.com
+                companyId: 312
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/AccountGone"
+        "423":
+          $ref: "#/components/responses/Blocked"
+        "500":
+          $ref: "#/components/responses/AuthServerError"
+
+  /api/v2/zapier/report:
+    get:
+      operationId: getReport
+      tags: [Reports]
+      summary: Get the attendance report
+      description: |
+        Returns one row per employee per day for a date range, one page of
+        employees at a time. This backs the **Get Report** action.
+
+        **Who can call it**
+
+        The connected user needs the ClockIt permission **Allow this user to
+        view admin's basic report**. Without it you get `403`.
+
+        **Paging**
+
+        - Pages hold up to `pageSize` employees, and every day in the range
+          for each of them. So 25 employees and 7 days give 175 rows.
+        - Employees come in order of `userId`.
+        - If `hasMore` is `true`, call again with `cursor` set to
+          `nextCursor` and the same other values.
+        - Stop when `hasMore` is `false`. The last page can be empty: when a
+          page is exactly full, ClockIt says `hasMore: true` even if no one
+          is left.
+
+        **Who is in the report**
+
+        Only employees who are active and tracked in ClockIt. Employees who
+        have left, or are not tracked, are not in the report, even for days
+        they worked.
+
+        **Times and durations**
+
+        - Fields ending in `InMilliseconds`, and `lateBy`, `earlyBy`,
+          `earlyGoing` and `lateGoing`, are whole milliseconds.
+        - Fields ending in `Hours` are decimal hours rounded to 2 places,
+          such as `8.25`.
+        - Times such as `punchedIn` are `HH:mm:ss` with no date and no offset.
+      parameters:
+        - name: startDate
+          in: query
+          required: true
+          description: |
+            First day of the range, included. Send `YYYY-MM-DD`. A full date
+            and time with an offset also works. ClockIt keeps the date as
+            written, so `2026-11-02T00:00:00+05:30` means 2 November.
+          schema:
+            type: string
+          example: "2026-11-02"
+        - name: endDate
+          in: query
+          required: true
+          description: |
+            Last day of the range, included. Same format as `startDate`. It
+            cannot be before `startDate`. The range can be at most 366 days.
+          schema:
+            type: string
+          example: "2026-11-08"
+        - $ref: "#/components/parameters/SiteIdList"
+        - $ref: "#/components/parameters/DepartmentIdList"
+        - name: userId
+          in: query
+          required: false
+          description: |
+            Only these employees. Use `userId` values from
+            `GET /api/v2/zapier/employees`. Same list formats as `siteId`.
+          schema:
+            type: string
+          example: "[4821,4822]"
+        - $ref: "#/components/parameters/ReportsToList"
+        - name: pageSize
+          in: query
+          required: false
+          description: |
+            Employees per page. Default `25`, most `100`. A larger number is
+            cut to `100`. Zero, a negative number or text gives `25`.
+          schema:
+            type: integer
+            default: 25
+            maximum: 100
+          example: 100
+        - name: cursor
+          in: query
+          required: false
+          description: The `nextCursor` value from the page before. Leave it out for the first page.
+          schema:
+            type: integer
+          example: 4822
+      responses:
+        "200":
+          description: One page of the report.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReportPage"
+              example:
+                reportId: rpt_c998a4dab7b1a4ffe12e570d38cfddd3
+                generatedAt: "2026-11-09 04:20:12"
+                startDate: "2026-11-02"
+                endDate: "2026-11-02"
+                data:
+                  - id: row_a6def216909007789fa445e10d426a1b
+                    date: "2026-11-02"
+                    userId: 4821
+                    firstname: Jane
+                    lastname: Doe
+                    fullname: Jane Doe
+                    email: jane.doe@example.com
+                    employeeId: EMP-0042
+                    enrollNumber: "9159"
+                    gender: FEMALE
+                    designation: Shift Lead
+                    employmentType: FULL-TIME
+                    groupName: Employee
+                    tags: null
+                    siteId: 22
+                    siteName: Main Office
+                    departmentId: 1
+                    departmentName: Kitchen
+                    joinedOn: "2024-01-11"
+                    lastDate: null
+                    reportsToUserId: 4800
+                    reportsToFirstname: John
+                    reportsToLastname: Smith
+                    reportsToEmail: john.smith@example.com
+                    tzName: (UTC+05:30) Chennai, Kolkata, Mumbai, New Delhi
+                    tzOffset: 330
+                    totalWorkedDurationInMilliseconds: 34980000
+                    totalBreakDurationInMilliseconds: 3600000
+                    totalDurationInMilliseconds: 38580000
+                    requiredWorkDurationInMilliseconds: 27000000
+                    actualRequiredWorkDurationInMilliseconds: 27000000
+                    regularWorkDurationInMilliseconds: 27000000
+                    totalDirectOvertimeInMilliseconds: 7980000
+                    allowedBreakDurationInMilliseconds: 0
+                    excessBreakDurationInMilliseconds: 0
+                    totalWorkedHours: 9.72
+                    totalBreakHours: 1
+                    totalDurationHours: 10.72
+                    requiredWorkHours: 7.5
+                    regularWorkHours: 7.5
+                    directOvertimeHours: 2.22
+                    excessBreakHours: 0
+                    status: PRESENT
+                    isWorkingDay: 1
+                    isAbsent: 0
+                    isHoliday: 0
+                    holidayName: null
+                    isFixedHolidayDuration: 0
+                    fixedHolidayWorkHours: null
+                    isOnApprovedLeave: 0
+                    isOnBusinessTravel: 0
+                    hasPunchError: 0
+                    hasTimeTemplate: 1
+                    templateName: Day shift
+                    startTime: "09:00:00"
+                    endTime: "17:30:00"
+                    numberOfBreaks: 0
+                    lateBy: 0
+                    earlyBy: 8820000
+                    earlyGoing: 840000
+                    lateGoing: 0
+                    isTimesheetApproved: 0
+                    timesheetApprovedByUserId: null
+                    timesheetApprovedByFirstname: null
+                    timesheetApprovedByLastname: null
+                    timesheetComments: null
+                    timesheetApprovedAt: null
+                    punchedIn: "06:33:00"
+                    punchedOut: "17:16:00"
+                    punchedInRounded: "06:33:00"
+                    punchedOutRounded: "17:16:00"
+                    numberOfPunches: 2
+                    punches:
+                      - type: Biometric
+                        date: "2026-11-02 06:33:00"
+                        time: "06:33:00"
+                        deviceName: null
+                        connectionName: Front door reader
+                        geofenceTags: null
+                        ipAddress: null
+                      - type: Biometric
+                        date: "2026-11-02 17:16:00"
+                        time: "17:16:00"
+                        deviceName: null
+                        connectionName: Front door reader
+                        geofenceTags: null
+                        ipAddress: null
+                    correctionApprovedByFirstname: null
+                    correctionApprovedByLastname: null
+                    correctionRequestComments: null
+                    leaves: []
+                    totalLeaveDays: 0
+                    totalLeaveHours: 0
+                nextCursor: 4821
+                hasMore: true
+        "400":
+          description: |
+            A date is wrong. The reasons are:
+
+            - `startDate` or `endDate` is missing or not a date.
+            - `startDate` is after `endDate`.
+            - The range is longer than 366 days.
+
+            Use the status code to detect this error. In production the body
+            does not carry the reason, so do not parse it.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            Either the connected user does not have the report permission, or
+            the account is gone or not active. Reconnecting does not fix a
+            missing permission: an admin must grant it in ClockIt. Use the
+            status code. In production the body for the missing permission
+            case can be empty.
+        "423":
+          $ref: "#/components/responses/Blocked"
+        "500":
+          description: ClockIt could not build the report. Try again.
+
+  /api/v2/zapier/employees:
+    get:
+      operationId: getEmployees
+      tags: [Employees]
+      summary: Find employees
+      description: |
+        Returns employees in the connected user's company, sorted by first
+        name, then last name. This backs the **Find Employee** search and the
+        Employees dropdown.
+
+        - All filters are optional and work together (AND).
+        - With no filter, you get every active, tracked employee, up to
+          `limit`.
+        - No match gives `200` with an empty list `[]`.
+      parameters:
+        - name: email
+          in: query
+          required: false
+          description: Exact email match.
+          schema:
+            type: string
+            format: email
+          example: jane.doe@example.com
+        - name: employeeId
+          in: query
+          required: false
+          description: |
+            Exact match on the company's own employee code. Two employees can
+            share a code, so you can get more than one row.
+          schema:
+            type: string
+          example: EMP-0042
+        - name: search
+          in: query
+          required: false
+          description: Text found anywhere in the email, the employee code, or the full name.
+          schema:
+            type: string
+          example: jane
+        - $ref: "#/components/parameters/SiteIdList"
+        - $ref: "#/components/parameters/DepartmentIdList"
+        - $ref: "#/components/parameters/ReportsToList"
+        - name: includeInactive
+          in: query
+          required: false
+          description: |
+            Send `true` to also get employees who are inactive (for example,
+            have left) or not tracked. Any other value is treated as `false`.
+          schema:
+            type: string
+            enum: ["true", "false"]
+            default: "false"
+        - name: limit
+          in: query
+          required: false
+          description: |
+            Most rows to return. Default `300`. There is no upper cap. `0`
+            or text gives `300`. Send a whole number of 1 or more: a negative
+            number gives `400`.
+          schema:
+            type: integer
+            minimum: 1
+            default: 300
+          example: 100
+      responses:
+        "200":
+          description: The matching employees.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Employee"
+              example:
+                - userId: 4821
+                  firstname: Jane
+                  lastname: Doe
+                  fullname: Jane Doe
+                  email: jane.doe@example.com
+                  employeeId: EMP-0042
+                  enrollNumber: null
+                  phone: null
+                  designation: Shift Lead
+                  gender: FEMALE
+                  employmentType: FULL-TIME
+                  groupName: Employee
+                  tags: null
+                  status: active
+                  isTracked: 1
+                  siteId: 22
+                  siteName: Main Office
+                  departmentId: 1
+                  departmentName: Kitchen
+                  reportsToUserId: 4800
+                  reportsToFirstname: John
+                  reportsToLastname: Smith
+                  reportsToEmail: john.smith@example.com
+                  joinedOn: "2024-01-11"
+                  lastDate: null
+                  tzName: (UTC+04:00) Abu Dhabi, Muscat
+                  tzOffset: 240
+        "400":
+          description: |
+            ClockIt could not run the search, for example because `limit` is
+            negative. The body uses the ClockIt error shape with `code`
+            `100`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClockItError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/AccountGone"
+        "423":
+          $ref: "#/components/responses/Blocked"
+        "500":
+          $ref: "#/components/responses/AuthServerError"
+
+  /api/v2/zapier/sites:
+    get:
+      operationId: getSites
+      tags: [Organization]
+      summary: List sites
+      description: |
+        Returns every site in the company that is not deleted, sorted by
+        name. This fills the Sites dropdown.
+      responses:
+        "200":
+          description: The sites.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Site"
+              example:
+                - id: 22
+                  name: Main Office
+                  tzName: (UTC+04:00) Abu Dhabi, Muscat
+                  tzOffset: 240
+                  weeklyOvertime: 40
+                  monthlyOvertime: null
+                - id: 444
+                  name: Warehouse
+                  tzName: (UTC-07:00) Mountain Time (US & Canada)
+                  tzOffset: -420
+                  weeklyOvertime: null
+                  monthlyOvertime: 160
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/AccountGone"
+        "423":
+          $ref: "#/components/responses/Blocked"
+        "500":
+          $ref: "#/components/responses/AuthServerError"
+
+  /api/v2/zapier/departments:
+    get:
+      operationId: getDepartments
+      tags: [Organization]
+      summary: List departments
+      description: |
+        Returns the company's departments that are not deleted, sorted by
+        site name, then department name. Each row names its site, so you
+        can tell two "Sales" departments apart. This fills the Departments
+        dropdown.
+      parameters:
+        - $ref: "#/components/parameters/SiteIdList"
+      responses:
+        "200":
+          description: The departments.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Department"
+              example:
+                - id: 1
+                  name: Kitchen
+                  siteId: 22
+                  siteName: Main Office
+                - id: 210
+                  name: Management
+                  siteId: 22
+                  siteName: Main Office
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/AccountGone"
+        "423":
+          $ref: "#/components/responses/Blocked"
+        "500":
+          $ref: "#/components/responses/AuthServerError"
+
+  /api/v2/zapier/managers:
+    get:
+      operationId: getManagers
+      tags: [Organization]
+      summary: List managers
+      description: |
+        Returns active users who have at least one active direct report,
+        sorted by first name, then last name. This fills the Reports To
+        dropdown. Use `userId` as the `reportsTo` filter on other routes.
+      parameters:
+        - $ref: "#/components/parameters/SiteIdList"
+      responses:
+        "200":
+          description: The managers.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Manager"
+              example:
+                - userId: 4800
+                  firstname: John
+                  lastname: Smith
+                  fullname: John Smith
+                  email: john.smith@example.com
+                  siteId: 22
+                  numberOfReports: 7
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/AccountGone"
+        "423":
+          $ref: "#/components/responses/Blocked"
+        "500":
+          $ref: "#/components/responses/AuthServerError"
+
+components:
+  securitySchemes:
+    zapierOAuth:
+      type: http
+      scheme: bearer
+      description: |
+        The `access_token` from `POST /api/v2/zapier/oauth/token`, sent as
+        `Authorization: Bearer YOUR_ACCESS_TOKEN`. Write `Bearer` with a
+        capital B. An access token lasts 1 hour (`expires_in: 3600`). When it
+        runs out you get `401`; use the refresh token to get a new one.
+
+  parameters:
+    SiteIdList:
+      name: siteId
+      in: query
+      required: false
+      description: |
+        Only these sites. Use `id` values from `GET /api/v2/zapier/sites`.
+        Send a JSON array (`[22,444]`), a comma list (`22,444`) or one id
+        (`22`). Values that are not numbers are dropped. If none are left,
+        the filter is off.
+      schema:
+        type: string
+      example: "[22,444]"
+    DepartmentIdList:
+      name: departmentId
+      in: query
+      required: false
+      description: |
+        Only these departments. Use `id` values from
+        `GET /api/v2/zapier/departments`. Same list formats as `siteId`.
+      schema:
+        type: string
+      example: "[1,210]"
+    ReportsToList:
+      name: reportsTo
+      in: query
+      required: false
+      description: |
+        Only employees whose manager is one of these users. Use `userId`
+        values from `GET /api/v2/zapier/managers`. Same list formats as
+        `siteId`.
+      schema:
+        type: string
+      example: "[4800]"
+
+  responses:
+    Unauthorized:
+      description: |
+        The access token is missing, not a `Bearer` token, expired, or not
+        valid. Refresh the token and try again. Every token problem is `401`
+        on purpose, so Zapier's auto refresh can fix it.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OAuthError"
+          examples:
+            missing:
+              summary: No header
+              value:
+                error: invalid_token
+                error_description: Authorization header is missing.
+            notBearer:
+              summary: Header is not Bearer
+              value:
+                error: invalid_token
+                error_description: Authorization header must be a Bearer token.
+            expired:
+              summary: Expired or bad token
+              value:
+                error: invalid_token
+                error_description: Access token is invalid or has expired.
+    AccountGone:
+      description: |
+        The token is valid, but the ClockIt user was deleted or is no longer
+        active. A refresh will not fix this, so ClockIt does not use `401`.
+        The user must be made active in ClockIt, or someone else must
+        connect.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OAuthError"
+          examples:
+            deleted:
+              summary: User deleted
+              value:
+                error: access_denied
+                error_description: The ClockIt account for this connection no longer exists.
+            inactive:
+              summary: User not active
+              value:
+                error: access_denied
+                error_description: The ClockIt account for this connection is not active.
+    Blocked:
+      description: |
+        The company's ClockIt account is blocked for billing. Every data
+        route fails until the company is active again. The body uses the
+        ClockIt error shape.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ClockItError"
+          example:
+            httpStatusCode: 423
+            code: 1
+            message: You account is currently blocked. Please contact your admin.
+    AuthServerError:
+      description: ClockIt could not check the token or read the data. Try again.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OAuthError"
+          example:
+            error: server_error
+            error_description: Could not verify the connection.
+
+  schemas:
+    OAuthError:
+      type: object
+      description: OAuth style error. Check `error` in your code.
+      required: [error, error_description]
+      properties:
+        error:
+          type: string
+          description: A short, fixed error name.
+          enum:
+            - invalid_request
+            - invalid_client
+            - invalid_grant
+            - unsupported_grant_type
+            - invalid_token
+            - access_denied
+            - server_error
+        error_description:
+          type: string
+          description: A plain English reason. The text can change, so do not match on it.
+
+    ClockItError:
+      type: object
+      description: The error shape used by shared ClockIt checks.
+      required: [code, message]
+      properties:
+        code:
+          type: integer
+          description: ClockIt's error number. `1` is a billing block. `402` is a body that is not valid JSON.
+        httpStatusCode:
+          type: integer
+          description: The same number as the HTTP status.
+        message:
+          type: string
+          description: A plain English reason.
+
+    AuthorizationCodeGrant:
+      type: object
+      title: authorization_code
+      required: [grant_type, client_id, client_secret, code, redirect_uri]
+      properties:
+        grant_type:
+          type: string
+          const: authorization_code
+        client_id:
+          type: string
+          example: YOUR_CLIENT_ID
+        client_secret:
+          type: string
+          example: YOUR_CLIENT_SECRET
+        code:
+          type: string
+          description: The `code` ClockIt put on your `redirect_uri`. It works once and lasts 60 seconds.
+          example: YOUR_AUTHORIZATION_CODE
+        redirect_uri:
+          type: string
+          format: uri
+          description: The exact `redirect_uri` you sent to authorize.
+          example: https://zapier.com/dashboard/auth/oauth/return/App244969CLIAPI/
+        code_verifier:
+          type: string
+          description: Needed only if you sent `code_challenge` to authorize.
+
+    RefreshTokenGrant:
+      type: object
+      title: refresh_token
+      required: [grant_type, client_id, client_secret, refresh_token]
+      properties:
+        grant_type:
+          type: string
+          const: refresh_token
+        client_id:
+          type: string
+          example: YOUR_CLIENT_ID
+        client_secret:
+          type: string
+          example: YOUR_CLIENT_SECRET
+        refresh_token:
+          type: string
+          description: Your latest refresh token. Each one works once.
+          example: YOUR_REFRESH_TOKEN
+
+    TokenResponse:
+      type: object
+      required: [token_type, access_token, refresh_token, expires_in, scope]
+      properties:
+        token_type:
+          type: string
+          const: bearer
+          description: Always `bearer`, in lower case. In the header, write `Bearer`.
+        access_token:
+          type: string
+          description: 'Send it as `Authorization: Bearer <access_token>`. Lasts `expires_in` seconds.'
+        refresh_token:
+          type: string
+          description: A 128 character hex text. Lasts 30 days. Works once; each refresh returns a new one.
+        expires_in:
+          type: integer
+          description: Access token life in seconds. Always `3600` (1 hour).
+          example: 3600
+        scope:
+          type: string
+          description: The `scope` you sent to authorize, or `profile` if you sent none.
+          example: profile
+
+    Me:
+      type: object
+      required: [id, name, email, companyId]
+      properties:
+        id:
+          type: integer
+          description: The user's ClockIt id.
+        name:
+          type: string
+          description: First and last name.
+        email:
+          type: string
+          format: email
+        companyId:
+          type: integer
+          description: The user's company. All data routes read this company.
+
+    Site:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        tzName:
+          type: string
+          description: The site's time zone, as a label.
+        tzOffset:
+          type: integer
+          description: The time zone offset from UTC, in minutes.
+        weeklyOvertime:
+          type: [number, "null"]
+          description: The site's weekly overtime setting, if set.
+        monthlyOvertime:
+          type: [number, "null"]
+          description: The site's monthly overtime setting, if set.
+
+    Department:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        siteId:
+          type: integer
+        siteName:
+          type: string
+
+    Manager:
+      type: object
+      properties:
+        userId:
+          type: integer
+        firstname:
+          type: [string, "null"]
+        lastname:
+          type: [string, "null"]
+        fullname:
+          type: string
+        email:
+          type: string
+          format: email
+        siteId:
+          type: integer
+        numberOfReports:
+          type: integer
+          description: How many active employees report to this user.
+
+    Employee:
+      type: object
+      properties:
+        userId:
+          type: integer
+          description: The employee's ClockIt id. Use it in the report's `userId` filter.
+        firstname:
+          type: [string, "null"]
+        lastname:
+          type: [string, "null"]
+        fullname:
+          type: [string, "null"]
+        email:
+          type: [string, "null"]
+        employeeId:
+          type: [string, "null"]
+          description: The company's own employee code.
+        enrollNumber:
+          type: [string, "null"]
+          description: The employee's number on a biometric device, if enrolled.
+        phone:
+          type: [string, "null"]
+        designation:
+          type: [string, "null"]
+          description: Job title.
+        gender:
+          type: [string, "null"]
+        employmentType:
+          type: [string, "null"]
+          description: For example `FULL-TIME`.
+        groupName:
+          type: [string, "null"]
+          description: The ClockIt role group, such as `Admin` or `Employee`.
+        tags:
+          type: [string, "null"]
+        status:
+          type: [string, "null"]
+          description: For example `active` or `inactive`.
+        isTracked:
+          type: integer
+          description: "`1` if ClockIt tracks this employee's time, else `0`."
+        siteId:
+          type: integer
+        siteName:
+          type: [string, "null"]
+        departmentId:
+          type: [integer, "null"]
+        departmentName:
+          type: [string, "null"]
+        reportsToUserId:
+          type: [integer, "null"]
+          description: The manager's `userId`.
+        reportsToFirstname:
+          type: [string, "null"]
+        reportsToLastname:
+          type: [string, "null"]
+        reportsToEmail:
+          type: [string, "null"]
+        joinedOn:
+          type: [string, "null"]
+          format: date
+          description: Join date, `YYYY-MM-DD`.
+        lastDate:
+          type: [string, "null"]
+          format: date
+          description: Last working date, `YYYY-MM-DD`, if set.
+        tzName:
+          type: [string, "null"]
+          description: The employee's own time zone, or the site's if none is set.
+        tzOffset:
+          type: [integer, "null"]
+          description: Offset from UTC in minutes, from the same source as `tzName`.
+
+    ReportPage:
+      type: object
+      required: [reportId, generatedAt, startDate, endDate, data, nextCursor, hasMore]
+      properties:
+        reportId:
+          type: string
+          description: |
+            An id for the query: the same company, dates and filters always
+            give the same id, on every page. It starts with `rpt_`.
+        generatedAt:
+          type: string
+          description: When ClockIt built this page, `YYYY-MM-DD HH:mm:ss`.
+        startDate:
+          type: string
+          format: date
+          description: The start date ClockIt used, `YYYY-MM-DD`.
+        endDate:
+          type: string
+          format: date
+          description: The end date ClockIt used, `YYYY-MM-DD`.
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReportRow"
+        nextCursor:
+          type: [integer, "null"]
+          description: Send this as `cursor` to get the next page. `null` when `hasMore` is `false`.
+        hasMore:
+          type: boolean
+          description: "`true` if you should ask for another page."
+
+    ReportRow:
+      type: object
+      description: One employee on one day.
+      properties:
+        id:
+          type: string
+          description: |
+            A stable id for this employee and day. It starts with `row_` and
+            is the same whatever filters you use, so you can use it to find
+            or update a row you saved before.
+        date:
+          type: string
+          format: date
+          description: The day, `YYYY-MM-DD`.
+        userId:
+          type: integer
+        firstname:
+          type: [string, "null"]
+        lastname:
+          type: [string, "null"]
+        fullname:
+          type: [string, "null"]
+        email:
+          type: [string, "null"]
+        employeeId:
+          type: [string, "null"]
+        enrollNumber:
+          type: [string, "null"]
+        gender:
+          type: [string, "null"]
+        designation:
+          type: [string, "null"]
+        employmentType:
+          type: [string, "null"]
+        groupName:
+          type: [string, "null"]
+        tags:
+          type: [string, "null"]
+        siteId:
+          type: integer
+        siteName:
+          type: [string, "null"]
+        departmentId:
+          type: [integer, "null"]
+        departmentName:
+          type: [string, "null"]
+        joinedOn:
+          type: [string, "null"]
+          format: date
+        lastDate:
+          type: [string, "null"]
+          format: date
+        reportsToUserId:
+          type: [integer, "null"]
+        reportsToFirstname:
+          type: [string, "null"]
+        reportsToLastname:
+          type: [string, "null"]
+        reportsToEmail:
+          type: [string, "null"]
+        tzName:
+          type: [string, "null"]
+        tzOffset:
+          type: [integer, "null"]
+        totalWorkedDurationInMilliseconds:
+          type: integer
+          description: Time worked.
+        totalBreakDurationInMilliseconds:
+          type: integer
+          description: Time on break.
+        totalDurationInMilliseconds:
+          type: integer
+          description: Worked time plus break time.
+        requiredWorkDurationInMilliseconds:
+          type: integer
+          description: Time the employee was expected to work.
+        actualRequiredWorkDurationInMilliseconds:
+          type: integer
+        regularWorkDurationInMilliseconds:
+          type: integer
+          description: |
+            Regular (not overtime) time. If there is any overtime this is the
+            required time. If not, it is the worked time.
+        totalDirectOvertimeInMilliseconds:
+          type: integer
+          description: Overtime on this day.
+        allowedBreakDurationInMilliseconds:
+          type: integer
+        excessBreakDurationInMilliseconds:
+          type: integer
+          description: Break time over the allowed break.
+        totalWorkedHours:
+          type: [number, "null"]
+          description: "`totalWorkedDurationInMilliseconds` in hours, 2 decimal places."
+        totalBreakHours:
+          type: [number, "null"]
+        totalDurationHours:
+          type: [number, "null"]
+        requiredWorkHours:
+          type: [number, "null"]
+        regularWorkHours:
+          type: [number, "null"]
+        directOvertimeHours:
+          type: [number, "null"]
+        excessBreakHours:
+          type: [number, "null"]
+        status:
+          type: [string, "null"]
+          description: |
+            The day's status. ClockIt picks the first one that fits, in this
+            order: `MISSING PUNCH`, `ABSENT`, `EDITED` (an approved
+            correction), `WEEKEND`, `PRESENT`. `null` if none fits.
+          enum: [MISSING PUNCH, ABSENT, EDITED, WEEKEND, PRESENT, null]
+        isWorkingDay:
+          type: [integer, "null"]
+          description: "`1` or `0`."
+        isAbsent:
+          type: [integer, "null"]
+          description: "`1` or `0`."
+        isHoliday:
+          type: [integer, "null"]
+          description: "`1` or `0`."
+        holidayName:
+          type: [string, "null"]
+        isFixedHolidayDuration:
+          type: [integer, "null"]
+        fixedHolidayWorkHours:
+          type: [number, "null"]
+        isOnApprovedLeave:
+          type: [integer, "null"]
+          description: "`1` if the employee has approved leave on this day."
+        isOnBusinessTravel:
+          type: integer
+        hasPunchError:
+          type: [integer, "null"]
+          description: "`1` if ClockIt found a missing punch on this day."
+        hasTimeTemplate:
+          type: [integer, "null"]
+          description: "`1` if the employee has a work hours template on this day."
+        templateName:
+          type: [string, "null"]
+          description: The work hours template name.
+        startTime:
+          type: [string, "null"]
+          description: Template start time, `HH:mm:ss`.
+        endTime:
+          type: [string, "null"]
+          description: Template end time, `HH:mm:ss`.
+        numberOfBreaks:
+          type: [integer, "null"]
+        lateBy:
+          type: [integer, "null"]
+          description: How late the employee punched in, in milliseconds. `0` means on time.
+        earlyBy:
+          type: [integer, "null"]
+          description: How early the employee punched in, in milliseconds.
+        earlyGoing:
+          type: [integer, "null"]
+          description: How early the employee punched out, in milliseconds.
+        lateGoing:
+          type: [integer, "null"]
+          description: How late the employee punched out, in milliseconds.
+        isTimesheetApproved:
+          type: [integer, "null"]
+          description: "`1` if the timesheet for this day is approved."
+        timesheetApprovedByUserId:
+          type: [integer, "null"]
+        timesheetApprovedByFirstname:
+          type: [string, "null"]
+        timesheetApprovedByLastname:
+          type: [string, "null"]
+        timesheetComments:
+          type: [string, "null"]
+        timesheetApprovedAt:
+          type: [string, "null"]
+          description: "`YYYY-MM-DD HH:mm:ss`."
+        punchedIn:
+          type: [string, "null"]
+          description: First punch in, `HH:mm:ss`.
+        punchedOut:
+          type: [string, "null"]
+          description: Last punch out, `HH:mm:ss`.
+        punchedInRounded:
+          type: [string, "null"]
+          description: First punch in, rounded, `HH:mm:ss`.
+        punchedOutRounded:
+          type: [string, "null"]
+          description: Last punch out, rounded, `HH:mm:ss`.
+        numberOfPunches:
+          type: integer
+        punches:
+          type: array
+          items:
+            $ref: "#/components/schemas/Punch"
+        correctionApprovedByFirstname:
+          type: [string, "null"]
+        correctionApprovedByLastname:
+          type: [string, "null"]
+        correctionRequestComments:
+          type: [string, "null"]
+        leaves:
+          type: array
+          description: Approved leave on this day, added up per leave type and unit.
+          items:
+            $ref: "#/components/schemas/LeaveTotal"
+        totalLeaveDays:
+          type: number
+        totalLeaveHours:
+          type: number
+
+    Punch:
+      type: object
+      properties:
+        type:
+          type: [string, "null"]
+          description: Where the punch came from, for example `Biometric`.
+        date:
+          type: [string, "null"]
+          description: "`YYYY-MM-DD HH:mm:ss`."
+        time:
+          type: [string, "null"]
+          description: "`HH:mm:ss`."
+        deviceName:
+          type: [string, "null"]
+        connectionName:
+          type: [string, "null"]
+          description: The name of the device connection, if any.
+        geofenceTags:
+          type: [string, "null"]
+          description: Geofence tags joined with commas, or `null`.
+        ipAddress:
+          type: [string, "null"]
+
+    LeaveTotal:
+      type: object
+      properties:
+        leaveTypeId:
+          type: [integer, "null"]
+        name:
+          type: [string, "null"]
+          description: The leave type, such as `Casual Leaves`.
+        unit:
+          type: [string, "null"]
+          description: The leave unit, for example `days`.
+        unitsPerDay:
+          type: number
+        numberOfUnits:
+          type: number

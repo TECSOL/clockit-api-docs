@@ -1,0 +1,93 @@
+---
+title: "Dates and times"
+description: "The date format the ClockIt API accepts, how date ranges work, and which time zone the times you get back are in."
+---
+
+## Send dates as `YYYY-MM-DD`
+
+Every date you send is a plain calendar date: four-digit year, two-digit month, two-digit day.
+
+```text
+2026-12-01
+```
+
+- No time, no time zone, no slashes.
+- `12/01/2026`, `2026-12-01T00:00:00Z` and `1 Dec 2026` are **not** supported.
+
+<Warning>
+  Only the schedules endpoint rejects every other format with an error. The other endpoints check the date more loosely. A wrong format, like `01-12-2026`, can pass the check and then give you error `101`, wrong results or an empty list. Always send exactly `YYYY-MM-DD`.
+</Warning>
+
+## Date ranges
+
+These endpoints need a range, sent as `start_date` and `end_date`:
+
+| Endpoint | Range rule |
+|---|---|
+| `GET /users/logs` | No limit |
+| `GET /users/{user_id}/logs` | No limit |
+| `GET /checkins/logs` | No limit |
+| `GET /basic_reports/attendance_report` | No limit |
+| `GET /users/schedules` | **31 days at most** |
+| `GET /holidays` | No limit |
+| `GET /leave_requests` | No limit |
+
+The rules:
+
+- **Both dates are required.** A missing `start_date` gets error `9000`. A missing `end_date` gets error `9001`.
+- **Both ends count.** `start_date=2026-12-01&end_date=2026-12-07` covers seven days, the 1st to the 7th.
+- **One day is fine.** Send the same date twice: `start_date=2026-12-01&end_date=2026-12-01`.
+- **The end cannot be before the start.** That gets error `9002`.
+- **Schedules: 31 days at most, counting both ends.** `2026-12-01` to `2026-12-31` works. `2026-12-01` to `2027-01-01` is 32 days and gets error `9004`.
+- **Keep ranges short.** Where there is no limit, a long range for a big team builds a lot of data and is slow. Ask for 31 days or less per call, and split longer periods.
+
+### Holidays and leave requests overlap the range
+
+For holidays and leave requests, you get every item that **touches** your range, not only the ones that start inside it.
+
+Example: Jane Doe takes leave from `2026-11-28` to `2026-12-02`. You ask for `start_date=2026-12-01&end_date=2026-12-31`. Her leave is in the reply, because two of its days fall in December.
+
+### Endpoints without dates
+
+Sites, departments, geofences, IP list, leave balances and punch take no dates.
+
+## Time zones
+
+<Info>
+  Times come back in **the employee's local time**, with no time zone or offset in the text. They are not in UTC.
+</Info>
+
+- "Local time" means the employee's own time zone if one is set on the employee. If not, it is the time zone of the employee's site.
+- Example: Jane Doe works at a site in New York. She clocks in at 9:00 in the morning, New York time. The API returns `"2026-12-01 09:00:00"`, not `"2026-12-01 14:00:00"`.
+- Two employees in two time zones can both show `09:00:00`. Each one is their own local 9:00.
+- The dates you send work the same way. `2026-12-01` means December 1 in each employee's own time zone.
+
+### How to turn a time into UTC
+
+1. Call `GET /sites`. Each site has a `timezone`, like `"(UTC-05:00) Eastern Time (US & Canada)"`.
+2. Match the employee's site to that list.
+3. Convert the local time with that time zone in your code.
+
+Watch out:
+
+- The `timezone` value is a **label**, not a standard time zone name like `America/New_York`. Map the label to a time zone name in your code.
+- The offset in the label, like `UTC-05:00`, does not change for daylight saving time. Do not use it as the offset for every date.
+- If an employee has their own time zone that is different from their site, the API does not return it. Their times are still in their own local time.
+
+## Formats you get back
+
+| Kind of value | Format | Example | Where you see it |
+|---|---|---|---|
+| Date | `YYYY-MM-DD` | `2026-12-01` | Day blocks in time logs and check-ins, the attendance report `date`, schedule `date`, holiday and leave dates |
+| Date and time | `YYYY-MM-DD HH:mm:ss` | `2026-12-01 09:00:00` | Punches, `punched_in` and `punched_out` in time logs, check-in and check-out times, schedule start, end, clock in and clock out, project time |
+| Time only | `HH:mm` (24-hour) | `09:00` | `punched_in` and `punched_out` in the attendance report |
+| Duration | Whole milliseconds | `28800000` (8 hours) | Every field that ends in `_in_milliseconds`. Divide by 3,600,000 to get hours. |
+
+Good to know:
+
+- **In logs and the attendance report, a day is a work day, not always a calendar day.** This covers all-employee time logs, one-employee time logs, check-in logs and the attendance report. A punch or check-in made before the start time of the employee's work hours template counts toward the day before. Example: Jane Doe's night shift template starts at 22:00. She clocks in at 22:00 on December 1 and clocks out at 06:00 on December 2. Both punches are listed under `2026-12-01`.
+- **Schedules use the scheduled date.** A shift is listed under the date it was scheduled for, even if it ends the next day.
+- **Holidays and leave use plain calendar dates.**
+- **`punched_in` and `punched_out` are rounded times.** They follow your company's rounding rules. The `punches` list shows each punch on its own.
+- **Photo and document links expire.** Check-in photos and leave request documents come as signed links. Each link works for at least 1 hour and stops working within 2 hours of your call. Download the file right away if you need to keep it. Call the endpoint again for a fresh link.
+- **The punch endpoint uses the current time.** You cannot send a time. ClockIt stamps the punch with "now" in the employee's local time.

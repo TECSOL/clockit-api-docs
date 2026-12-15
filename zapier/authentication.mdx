@@ -1,0 +1,250 @@
+---
+title: "Zapier authentication"
+description: "The full OAuth 2.0 flow for the ClockIt app on Zapier: authorize, sign in, consent, token swap, refresh and token life."
+---
+
+ClockIt is the OAuth 2.0 provider and Zapier is the client. The flow is the standard **authorization code** grant with refresh tokens.
+
+- A ClockIt user signs in and approves Zapier once.
+- Zapier gets an access token (1 hour) and a refresh token (30 days, works once).
+- Zapier refreshes on its own when a call answers `401`.
+
+## Settings for the Zapier app
+
+| Setting | Value |
+|---|---|
+| Grant type | Authorization code, with refresh |
+| Authorize URL | `https://api.clockit.io/api/v2/zapier/oauth/authorize` |
+| Token URL | `https://api.clockit.io/api/v2/zapier/oauth/token` |
+| Refresh URL | The same as the token URL. `grant_type` picks the grant. |
+| Client id and secret | One fixed pair, set in ClockIt's server config. There is no sign-up for new clients. |
+| Redirect URI | Must exactly match ClockIt's allow list. Production has one entry: `https://zapier.com/dashboard/auth/oauth/return/App244969CLIAPI/` |
+| Scope | Optional. Not checked by any route. The token reply says `profile` if you send none. |
+| PKCE | Optional. If you use it, the method must be `S256`. |
+| Test URL | `GET https://api.clockit.io/api/v2/zapier/me` |
+| Connection label | The `name` and `email` from the test call |
+
+## The flow at a glance
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User (browser)
+    participant Z as Zapier
+    participant API as ClockIt API
+    participant S as ClockIt sign-in page
+    Z->>U: Open the authorize URL
+    U->>API: GET /api/v2/zapier/oauth/authorize
+    API-->>U: 302 to the sign-in page, with zapier_state
+    U->>S: Sign in, or skip if already signed in
+    S->>API: GET /api/v2/zapier/oauth/authenticate (user's ClockIt login)
+    API-->>S: consentUrl (single use, 5 minutes)
+    S->>U: Go to consentUrl
+    U->>API: GET /api/v2/zapier/oauth/consent?ct=...
+    API-->>U: Consent page, Authorize Zapier?
+    U->>API: POST /api/v2/zapier/oauth/consent (Approve)
+    API-->>U: 302 to redirect_uri with code and state
+    U->>Z: Browser lands on Zapier
+    Z->>API: POST /api/v2/zapier/oauth/token (authorization_code)
+    API-->>Z: access_token, refresh_token, expires_in 3600
+    Z->>API: GET /api/v2/zapier/me (Bearer access_token)
+    API-->>Z: id, name, email, companyId
+    Note over Z,API: One hour later
+    Z->>API: GET /api/v2/zapier/report (expired token)
+    API-->>Z: 401 invalid_token
+    Z->>API: POST /api/v2/zapier/oauth/token (refresh_token)
+    API-->>Z: New access_token and new refresh_token
+```
+
+Only two routes are called by Zapier directly: **authorize** (through the user's browser) and **token** (from Zapier's server). The **authenticate** and **consent** routes are internal steps of ClockIt's own pages. They are listed below so you know what the user sees, not so you call them.
+
+## Step by step
+
+<Steps>
+  <Step title="Zapier sends the user to authorize">
+    Zapier opens this URL in the user's browser:
+
+    ```text
+    https://api.clockit.io/api/v2/zapier/oauth/authorize
+      ?response_type=code
+      &client_id=YOUR_CLIENT_ID
+      &redirect_uri=https%3A%2F%2Fzapier.com%2Fdashboard%2Fauth%2Foauth%2Freturn%2FApp244969CLIAPI%2F
+      &state=st123
+    ```
+
+    ClockIt checks, in this order:
+
+    | Check | Message on the error page |
+    |---|---|
+    | `response_type` is `code` | response_type must be "code". |
+    | `client_id` is ClockIt's Zapier client id | Unknown client_id. |
+    | `redirect_uri` exactly matches the allow list | redirect_uri is not registered for this client. |
+    | `state` is there | state is required. |
+    | If `code_challenge` is sent, the method is `S256` | code_challenge_method must be S256. |
+
+    - **Why exact match:** a prefix match would let an attacker add a path and catch the code. So `.../App244969CLIAPI/x` is rejected.
+    - **On failure** ClockIt shows an **Authorization Error** page. It does not redirect to `redirect_uri`, because that URL could not be trusted.
+    - **On success** ClockIt answers `302` and sends the browser to the ClockIt sign-in page at `https://portal.clockit.io`. Your request travels along in a `zapier_state` value.
+  </Step>
+  <Step title="The user signs in to ClockIt">
+    - If the user is not signed in, they see the ClockIt sign-in page and sign in as usual.
+    - If they are already signed in on that browser, ClockIt skips the form and goes straight on.
+
+    The sign-in page then calls `GET /api/v2/zapier/oauth/authenticate` with the user's own ClockIt login. This is an internal call. It:
+
+    - checks your authorize values again, because they made a round trip through the browser and cannot be trusted on the way back;
+    - takes the user and company from the user's login, never from a URL value;
+    - makes a **single-use consent link** that lasts **5 minutes**, and moves the browser to it.
+
+    If the company account is blocked for billing, this step fails and the user cannot connect.
+  </Step>
+  <Step title="The user sees the consent page">
+    The browser opens `https://api.clockit.io/api/v2/zapier/oauth/consent?ct=...`. The page is titled **Authorize Zapier?** and says "Zapier wants to connect to ClockIt." It shows:
+
+    - "This application is requesting read access to your ClockIt data:"
+    - Attendance & punches, Schedules, Leave, Correction requests, Holidays
+    - **Read-only access**
+    - Two buttons: **Approve** and **Deny**
+
+    Opening the page does not use up the link. Only clicking a button does. If the link is older than 5 minutes or was already used, the user sees **Link Expired** and must start again from Zapier.
+  </Step>
+  <Step title="The user clicks Approve or Deny">
+    The page posts the choice to `POST /api/v2/zapier/oauth/consent`. The consent link is used up at this point, so a second click fails.
+
+    **Approve** sends the browser to your `redirect_uri` with a one-time code and your `state`:
+
+    ```text
+    https://zapier.com/dashboard/auth/oauth/return/App244969CLIAPI/?code=YOUR_AUTHORIZATION_CODE&state=st123
+    ```
+
+    **Deny** sends the browser back with an error and your `state`:
+
+    ```text
+    https://zapier.com/dashboard/auth/oauth/return/App244969CLIAPI/?error=access_denied&state=st123
+    ```
+
+    ClockIt always returns `state` exactly as you sent it, on both paths, so you can match the reply to the request.
+  </Step>
+  <Step title="Zapier swaps the code for tokens">
+    Within **60 seconds**, Zapier's server calls the token URL. Send the values in a form body or a JSON body:
+
+    ```bash
+    curl -X POST "https://api.clockit.io/api/v2/zapier/oauth/token" \
+      -d grant_type=authorization_code \
+      -d client_id=YOUR_CLIENT_ID \
+      -d client_secret=YOUR_CLIENT_SECRET \
+      -d code=YOUR_AUTHORIZATION_CODE \
+      --data-urlencode "redirect_uri=https://zapier.com/dashboard/auth/oauth/return/App244969CLIAPI/"
+    ```
+
+    You get:
+
+    ```json
+    {
+      "token_type": "bearer",
+      "access_token": "YOUR_ACCESS_TOKEN",
+      "refresh_token": "YOUR_REFRESH_TOKEN",
+      "expires_in": 3600,
+      "scope": "profile"
+    }
+    ```
+
+    ClockIt checks, in this order:
+
+    1. `client_id` and `client_secret` are right. This runs first, so a caller without the secret can never use up a user's code.
+    2. `code` is there.
+    3. The code has not been used. It is marked used right now, even if a later check fails.
+    4. The code is not older than 60 seconds.
+    5. `redirect_uri` is the same one sent to authorize.
+    6. The code was made for this client.
+    7. If a `code_challenge` was sent to authorize, `code_verifier` matches it.
+
+    Any failure returns `400` with an OAuth error, such as `invalid_client` or `invalid_grant`. The user must then connect again.
+  </Step>
+  <Step title="Zapier tests the connection">
+    Zapier calls `GET /api/v2/zapier/me` with the new token:
+
+    ```bash
+    curl "https://api.clockit.io/api/v2/zapier/me" \
+      -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
+    ```
+
+    ```json
+    {
+      "id": 4821,
+      "name": "Jane Doe",
+      "email": "jane.doe@example.com",
+      "companyId": 312
+    }
+    ```
+
+    The connection is now ready.
+  </Step>
+</Steps>
+
+## Refresh the access token
+
+An access token lasts 1 hour. After that, data routes answer:
+
+```json
+{
+  "error": "invalid_token",
+  "error_description": "Access token is invalid or has expired."
+}
+```
+
+with status `401`. Get a new pair with the refresh token:
+
+```bash
+curl -X POST "https://api.clockit.io/api/v2/zapier/oauth/token" \
+  -d grant_type=refresh_token \
+  -d client_id=YOUR_CLIENT_ID \
+  -d client_secret=YOUR_CLIENT_SECRET \
+  -d refresh_token=YOUR_REFRESH_TOKEN
+```
+
+The reply has the same shape as the first token reply.
+
+- **The refresh token works once.** Each refresh returns a new refresh token and deletes the old one. Save the new one every time. Using an old one returns `400` `invalid_grant`.
+- **Each new refresh token lasts 30 days** from when it was made. As long as Zapier refreshes at least once every 30 days, the connection keeps going.
+- **Two refreshes at once:** if two calls send the same refresh token within 10 seconds, only the first works. The second gets `400` `invalid_grant`. Use the new tokens from the first call.
+
+### Why every token error on data routes is 401
+
+Zapier refreshes and retries only when it sees `401`. So data routes answer `401` for every token problem: no header, not `Bearer`, expired, or a bad signature. Problems a refresh cannot fix use other codes, so Zapier does not loop:
+
+| Problem | Status | `error` |
+|---|---|---|
+| Token missing, malformed or expired | `401` | `invalid_token` |
+| The ClockIt user was deleted | `403` | `access_denied` |
+| The ClockIt user is not active | `403` | `access_denied` |
+| The company is blocked for billing | `423` | ClockIt body, `code` `1` |
+
+For the same reason, the token URL never answers `401`. A wrong client secret is `400` `invalid_client`.
+
+## Token and link lifetimes
+
+| Item | Life | Single use | Where it goes |
+|---|---|---|---|
+| Consent link (`ct`) | 5 minutes | Yes | The user's browser |
+| Authorization code | 60 seconds | Yes | Your `redirect_uri`, then the token URL |
+| Access token | 1 hour (`expires_in: 3600`) | No | `Authorization: Bearer` on data routes |
+| Refresh token | 30 days | Yes, new one on each refresh | The token URL |
+
+## Disconnect a user
+
+ClockIt has no revoke endpoint.
+
+- Deleting the connection in Zapier makes Zapier forget the tokens.
+- An access token keeps working until its hour is up. A refresh token keeps working until it is used or its 30 days pass.
+- If the ClockIt user is made inactive or deleted, every data call fails at once with `403`.
+
+## Keep the client secret safe
+
+- Send `client_id` and `client_secret` only from your server, in the body of the token call. The token URL does not read an `Authorization: Basic` header.
+- Token replies carry `Cache-Control: no-store`, so no cache keeps a token.
+- Never put an access token or refresh token in a URL, a log or a task history you share.
+
+<Check>
+  Need help? Email us at [hello@clockit.io](mailto:hello@clockit.io).
+</Check>

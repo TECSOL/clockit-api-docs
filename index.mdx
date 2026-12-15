@@ -1,0 +1,69 @@
+---
+title: "ClockIt API"
+description: "Read your company's time, attendance, schedule and leave data from ClockIt, and add punches from your own systems."
+---
+
+The ClockIt API lets your own code talk to your ClockIt account.
+
+Use it to:
+
+- Send hours worked to your payroll or HR system.
+- Build your own reports and dashboards.
+- Check who is on leave or on a holiday before you plan work.
+- Clock an employee in or out from another system, like a door reader.
+
+## How it works
+
+- **One key per company.** An admin creates it in the ClockIt web app. You get an **App ID** and a **key**.
+- **The key acts for the whole company.** It is not tied to one person. Every key can call every endpoint.
+- **Mostly reads.** Twelve endpoints read data. One endpoint writes: it adds a punch.
+- **JSON in, JSON out.** Field names use `snake_case`, like `first_name`.
+- **IDs are short text codes**, like `aB3xY`, not numbers. Pass them back exactly as you got them.
+
+## Base URL
+
+```text
+https://api.clockit.io
+```
+
+Every data endpoint starts with your App ID:
+
+```text
+https://api.clockit.io/api/v1/app/YOUR_APP_ID/...
+```
+
+## What you can do
+
+| Group | What you get | Endpoint |
+|---|---|---|
+| Time logs | Punches, rounded in and out times and totals, day by day, for everyone or one employee | `GET /users/logs`, `GET /users/{user_id}/logs` |
+| Check-ins | Field check-ins and check-outs, with location and photos | `GET /checkins/logs` |
+| Schedules | Shifts assigned to employees, with their punches and project time | `GET /users/schedules` |
+| Sites | Your sites and their time zones | `GET /sites` |
+| Departments | Your departments, for all sites or one site | `GET /departments` |
+| Punch | Add a punch for an employee, at the current time | `POST /users/{user_id}/clock` |
+| Geofences | The map areas an employee may clock in from on mobile | `GET /users/{user_id}/mobile/geofences` |
+| IP list | The approved networks an employee may clock in from on the web | `GET /users/{user_id}/web/ip_list` |
+| Attendance report | One row per employee per day: worked time, breaks, overtime, late and early times, status | `GET /basic_reports/attendance_report` |
+| Holidays | Holidays for each site | `GET /holidays` |
+| Leave requests | Leave requests with type, dates and status | `GET /leave_requests` |
+| Leave balances | How much leave an employee has left, per leave type | `GET /users/{user_id}/leave_balances` |
+
+All paths above come after `/api/v1/app/YOUR_APP_ID`. The **API reference** tab at the top of this site lists every field.
+
+## Start here
+
+<Columns cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Get your key and make your first call in five minutes.
+  </Card>
+  <Card title="Authentication" icon="key" href="/authentication">
+    How to send your key, and how to keep it safe.
+  </Card>
+  <Card title="Dates and times" icon="calendar-days" href="/dates-and-times">
+    Date formats, ranges and time zones.
+  </Card>
+  <Card title="Errors" icon="triangle-exclamation" href="/errors">
+    Every error code, what it means and how to fix it.
+  </Card>
+</Columns>

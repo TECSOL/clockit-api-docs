@@ -1,0 +1,112 @@
+---
+title: "Quickstart"
+description: "Get your App ID and API key, then make your first ClockIt API call with curl."
+---
+
+This guide takes about five minutes. At the end you will have made a real call and read the reply.
+
+## Before you start
+
+- **A ClockIt user with billing access.** Only a user with the permission **Allow this user to manage company billing** can see and create the key. Company admins usually have it.
+- **An active ClockIt account.** If your company account is blocked for billing, every call fails. See [Authentication](/authentication#billing-block).
+- **A terminal with `curl`.** Any HTTP tool works. We use `curl` here.
+
+## Make your first call
+
+<Steps>
+  <Step title="Open the API key screen">
+    Pick the web app you use.
+
+    <Tabs>
+      <Tab title="ClockIt web app">
+        1. Sign in at [app.clockit.io](https://app.clockit.io).
+        2. At the bottom of the left sidebar, click your name and picture to open the menu.
+        3. Click **Company Settings**.
+        4. Click the **API** card. The **Manage API** page opens.
+      </Tab>
+      <Tab title="Classic web app">
+        1. Sign in at [portal.clockit.io](https://portal.clockit.io).
+        2. At the top right, click your name to open the menu.
+        3. Point to **Account Settings**.
+        4. Click **API Keys**.
+      </Tab>
+    </Tabs>
+  </Step>
+  <Step title="Create your key">
+    - If the **App ID** and **Key** boxes are empty, click **Refresh**. ClockIt creates a key and fills both boxes.
+    - If both boxes already have values, your company already has a key. Use it. Do **not** click **Refresh** unless you want to replace it: the old key stops working at once.
+
+    Copy both values:
+
+    - **App ID** – a short code, like `aB3xY`. It goes in the URL.
+    - **Key** – a long text that starts with `tick_`. It goes in the `Authorization` header.
+
+    <Warning>
+      The key gives full access to your company's ClockIt data. Keep it on your server. Never put it in a web page or a mobile app.
+    </Warning>
+  </Step>
+  <Step title="Test your key with ping">
+    Replace `YOUR_APP_ID` and `YOUR_API_KEY` with your values:
+
+    ```bash
+    curl "https://api.clockit.io/api/public/ping?appId=YOUR_APP_ID" \
+      -H "Authorization: Bearer YOUR_API_KEY"
+    ```
+
+    If the key and App ID are right, you get:
+
+    ```json
+    {
+      "success": true
+    }
+    ```
+
+    <Note>
+      The ping URL has no App ID in its path, so you must send it as the `appId` query value, as shown above. Without it, you get HTTP `500` with an empty `{}` body.
+    </Note>
+  </Step>
+  <Step title="Get your sites">
+    Now make a real data call. This one lists your sites:
+
+    ```bash
+    curl "https://api.clockit.io/api/v1/app/YOUR_APP_ID/sites" \
+      -H "Authorization: Bearer YOUR_API_KEY"
+    ```
+
+    You get something like this:
+
+    ```json
+    {
+      "data": [
+        {
+          "site_id": "aB3xY",
+          "name": "Main Office",
+          "timezone": "(UTC-05:00) Eastern Time (US & Canada)"
+        }
+      ]
+    }
+    ```
+  </Step>
+  <Step title="Read the reply">
+    - **`data`** holds the list. Most endpoints wrap their results in `data`.
+    - **`site_id`** is a short code, not a number. Pass it back as is. For example, list one site's departments with `GET /api/v1/app/YOUR_APP_ID/departments?site_id=aB3xY`.
+    - **`timezone`** is the site's time zone, shown as a label. Times for employees come back in local time. See [Dates and times](/dates-and-times).
+    - If something is wrong, you get an error body with a `code` instead. See [Errors](/errors).
+  </Step>
+</Steps>
+
+## Next steps
+
+- Pull last week's attendance:
+
+  ```bash
+  curl "https://api.clockit.io/api/v1/app/YOUR_APP_ID/basic_reports/attendance_report?start_date=2026-11-16&end_date=2026-11-22" \
+    -H "Authorization: Bearer YOUR_API_KEY"
+  ```
+
+- Learn how dates and ranges work in [Dates and times](/dates-and-times).
+- See every endpoint and field in the **API reference** tab.
+
+<Check>
+  Need help? Email us at [hello@clockit.io](mailto:hello@clockit.io).
+</Check>

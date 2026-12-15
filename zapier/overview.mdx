@@ -1,0 +1,142 @@
+---
+title: "Zapier integration"
+description: "What the ClockIt app on Zapier does, which ClockIt routes it calls, and how the pieces fit together."
+---
+
+The ClockIt app on Zapier lets a ClockIt user send attendance data to other apps. A payroll tool, a spreadsheet or an HR system can get daily hours without anyone exporting a file.
+
+This page is for Zapier reviewers and integration developers. It explains what each route is for. The **Zapier API reference** has every field.
+
+## What the integration does
+
+All Zapier features read data. None of them change anything in ClockIt.
+
+| Zapier feature | What the user gets | ClockIt route |
+|---|---|---|
+| Connect account | Signs in to ClockIt and approves access | `GET /api/v2/zapier/oauth/authorize`, `POST /api/v2/zapier/oauth/token` |
+| Connection test and label | Shows the connection as the user's name and email | `GET /api/v2/zapier/me` |
+| **Get Report** action | One row per employee per day: hours, punches, leave, timesheet status | `GET /api/v2/zapier/report` |
+| **Find Employee** search | Finds an employee by email, employee code or name | `GET /api/v2/zapier/employees` |
+| Sites dropdown | Picks sites for the report filter | `GET /api/v2/zapier/sites` |
+| Departments dropdown | Picks departments for the report filter | `GET /api/v2/zapier/departments` |
+| Employees dropdown | Picks employees for the report filter | `GET /api/v2/zapier/employees` |
+| Reports To dropdown | Picks managers for the report filter | `GET /api/v2/zapier/managers` |
+
+<Note>
+  There are no instant triggers and no webhooks. Zapier asks ClockIt for data when a Zap runs.
+</Note>
+
+## How the pieces fit
+
+<Steps>
+  <Step title="The user connects ClockIt">
+    Zapier sends the user to ClockIt. The user signs in, sees a ClockIt consent page, and clicks **Approve**. Zapier gets an access token and a refresh token. See [Authentication](/zapier/authentication) for every step.
+  </Step>
+  <Step title="Zapier tests the connection">
+    Zapier calls `GET /api/v2/zapier/me`. ClockIt answers with the user's `name` and `email`, and Zapier names the connection after them.
+  </Step>
+  <Step title="The user builds a Zap">
+    While the user fills in **Get Report**, Zapier calls the dropdown routes to list sites, departments, employees and managers. Each list item has a number id that goes back into the report filters.
+  </Step>
+  <Step title="The Zap runs">
+    Zapier calls `GET /api/v2/zapier/report` and asks for the next page while `hasMore` is `true`.
+  </Step>
+  <Step title="The token runs out">
+    After 1 hour a data route answers `401`. Zapier uses the refresh token to get a new pair and tries the call again.
+  </Step>
+</Steps>
+
+## Base URL
+
+```text
+https://api.clockit.io
+```
+
+Every route path starts with `/api/v2/zapier/`.
+
+## Whose data a call returns
+
+- A connection belongs to **one ClockIt user**: the user who clicked **Approve**.
+- Every data route returns data from **that user's company only**. ClockIt reads the company from the token. You never send a company id.
+- **Get Report** needs the ClockIt permission **Allow this user to view admin's basic report**. Without it, the call fails with `403`. An admin can grant it in ClockIt.
+- If the user is later deleted or made inactive in ClockIt, data calls fail with `403` and `"error": "access_denied"`. A token refresh does not fix this.
+- If the company account is blocked for billing, data calls fail with `423`.
+
+## Scopes
+
+ClockIt has no scopes you need to pick.
+
+- The `scope` value on authorize is optional. ClockIt stores it and returns it in the token reply.
+- If you send none, the token reply says `"scope": "profile"`.
+- No route checks the scope. It does not change what the token can read.
+
+## Send requests
+
+Send the access token in the `Authorization` header:
+
+```bash
+curl "https://api.clockit.io/api/v2/zapier/me" \
+  -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
+```
+
+You get:
+
+```json
+{
+  "id": 4821,
+  "name": "Jane Doe",
+  "email": "jane.doe@example.com",
+  "companyId": 312
+}
+```
+
+- Write `Bearer` with a capital **B**. `bearer` is rejected with `401`.
+- All data routes are `GET`. Send filters in the query string.
+- List filters such as `siteId` take a JSON array (`[22,444]`), a comma list (`22,444`) or one id (`22`).
+
+## Get a report
+
+```bash
+curl "https://api.clockit.io/api/v2/zapier/report?startDate=2026-11-02&endDate=2026-11-08&siteId=%5B22%5D&pageSize=100" \
+  -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
+```
+
+- `startDate` and `endDate` are both required and included. The range can be at most 366 days.
+- Each page holds up to `pageSize` employees (most 100), with one row for each day in the range.
+- When `hasMore` is `true`, call again with `cursor` set to `nextCursor`. The last page can be empty.
+- Hours come two ways: whole milliseconds (`totalWorkedDurationInMilliseconds`) and decimal hours (`totalWorkedHours`, such as `8.25`). Payroll tools usually want the decimal hours.
+- Each row has an `id` that stays the same for that employee and day, whatever filters you use. Use it to avoid saving the same day twice.
+- Only active, tracked employees are in the report. Employees who have left are not, even for days they worked.
+
+## Errors
+
+Most errors use the OAuth shape:
+
+```json
+{
+  "error": "invalid_token",
+  "error_description": "Access token is invalid or has expired."
+}
+```
+
+| Status | `error` | What to do |
+|---|---|---|
+| `401` | `invalid_token` | Refresh the token, then try again. Every token problem is `401` on purpose, so Zapier's auto refresh can fix it. |
+| `403` | `access_denied` | The ClockIt user was deleted or is not active. Reconnect with an active user. |
+| `403` | – | On **Get Report** only: the user lacks the report permission. |
+| `400` | – | On **Get Report**: a date is missing, wrong, out of order, or the range is over 366 days. |
+| `423` | – | The company is blocked for billing. The body is `{"httpStatusCode": 423, "code": 1, "message": "..."}`. |
+| `500` | `server_error` | Something failed on ClockIt's side. Try again. |
+
+<Warning>
+  For `400` and `403` on **Get Report**, rely on the status code. In production the body does not carry the reason and can be empty.
+</Warning>
+
+## Next steps
+
+- Read [Authentication](/zapier/authentication) for the full OAuth flow.
+- See every field in the **Zapier API reference**.
+
+<Check>
+  Need help? Email us at [hello@clockit.io](mailto:hello@clockit.io).
+</Check>

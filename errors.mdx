@@ -1,0 +1,68 @@
+---
+title: "Errors"
+description: "The shape of a ClockIt API error, and every error code with its meaning and fix."
+---
+
+## Error body
+
+When a call fails, you get an HTTP error status and a JSON body like this:
+
+```json
+{
+  "code": 8003,
+  "httpStatusCode": 400,
+  "message": "Invalid App ID. Please ensure that you have attached a valid App ID/API Key."
+}
+```
+
+| Field | What it is |
+|---|---|
+| `code` | A number that names the error. **Use this in your code.** |
+| `httpStatusCode` | The same HTTP status the response has. |
+| `message` | A short text for people. It can change, so do not match on it. |
+
+- Most errors use HTTP `400`, even when the problem is a missing record. Read `code` to tell them apart.
+- A good call returns HTTP `200`.
+
+## Error codes
+
+### Key and request checks
+
+These run before any data is read. See [Authentication](/authentication#what-clockit-checks-in-order) for the order.
+
+| HTTP | Code | Message | What it means | How to fix it |
+|---|---|---|---|---|
+| 400 | `402` | Invalid parameters. | You sent `Content-Type: application/json` with a body that is not valid JSON. ClockIt checks this before your key, so you can see it even with a wrong key. | Send valid JSON. For the punch endpoint, send `{}` or no body at all. |
+| 400 | `8000` | Malformed auth header. Please ensure you have attached your API key with the Authorization header. | The `Authorization` header is missing, or it is not `Bearer YOUR_API_KEY`. | Send `Authorization: Bearer YOUR_API_KEY`. Use a capital **B** and one space. |
+| 400 | `8001` | Please ensure that the Content-Type is set to application/json. | A `POST` call did not say it sends JSON. | Add `Content-Type: application/json`. |
+| 400 | `8003` | Invalid App ID. Please ensure that you have attached a valid App ID/API Key. | The App ID or the key is wrong, or the key was deleted or replaced. | Copy both values again from the API key screen. Check the App ID is in the URL. |
+| 423 | `1` | You account is currently blocked. Please contact your admin. | Your company's ClockIt account is blocked for billing. Your key is fine. | A ClockIt admin signs in and fixes billing. See [Billing block](/authentication#billing-block). |
+
+### Input checks
+
+| HTTP | Code | Message | What it means | How to fix it |
+|---|---|---|---|---|
+| 400 | `9000` | Please provide a valid start date. | `start_date` is missing or is not a date. | Send `start_date` as `YYYY-MM-DD`. |
+| 400 | `9001` | Please provide a valid end date. | `end_date` is missing or is not a date. | Send `end_date` as `YYYY-MM-DD`. |
+| 400 | `9002` | The end date cannot be before the start date. | `end_date` is earlier than `start_date`. | Swap the dates, or send the same date twice for one day. |
+| 400 | `9003` | Please provide a valid user ID. | The `user_id` is missing or is not a valid ID. | Use a `user_id` from another reply, such as time logs. Pass it exactly as you got it. |
+| 400 | `9004` | The date range cannot be longer than 31 days. | A schedules call asked for more than 31 days. Both ends count. | Split the range into chunks of 31 days or less. |
+| 400 | `9005` | Please provide a valid site ID. | The `site_id` filter is not a valid ID. Used by schedules and departments. | Use a `site_id` from `GET /sites`. |
+| 400 | `9006` | Please provide a valid department ID. | The `department_id` filter is not a valid ID. Used by schedules. | Use a `department_id` from `GET /departments`. |
+| 400 | `9007` | Please provide a valid page size. | `page_size` is not a whole number of 1 or more. Used by schedules. | Send a whole number from 1 up. Values above 50 are treated as 50. |
+| 400 | `9008` | Please provide a valid cursor. | The `cursor` is not a value ClockIt gave you. Used by schedules. | Send the `next_cursor` from the last page as is, or leave `cursor` out to start from the first page. |
+| 400 | `1020` | Your joining/hire date is set to a future date. Please contact your admin. | You tried to punch for an employee whose hire date is in the future. | Fix the employee's hire date in ClockIt, or wait until that date. |
+
+### Server and lookup errors
+
+| HTTP | Code | Message | What it means | How to fix it |
+|---|---|---|---|---|
+| 400 | `101` | Resource not found | The record was not found, a date was in the wrong format, **or** something failed while ClockIt read the data. Used by time logs, check-ins, punch, geofences and IP list. | Check the IDs, and send dates as `YYYY-MM-DD`. If they are right, wait a moment and retry once. If it keeps failing, contact support. |
+| 500 | `9009` | Something went wrong while processing the request. Please try again later. | Something failed on our side. Used by schedules, sites and departments. | Wait a moment and retry. If it keeps failing, contact support. |
+
+## Things to know
+
+- **Empty can mean failed.** The attendance report, holidays, leave requests and leave balances return an empty `data` list if something fails on our side. If you expect data and get none, retry before you trust the empty result.
+- **Code `8002` is never sent by this API.** It exists in ClockIt for another feature. You do not need to handle it.
+- **Retry only server problems.** Retrying a `400` with the same input gives the same error. Fix the input first.
+- **Need help?** Email [hello@clockit.io](mailto:hello@clockit.io) with the time of the call, the endpoint, the HTTP status and the `code`. Never send your API key.
